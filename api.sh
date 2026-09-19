@@ -9,7 +9,7 @@ help() {
  Usage:
    bash api.sh
     -h/--help                  help
-    -f/--file string           Configuration file (requires parameter)
+    -f/--file string           Account info / MASQUE config file (requires parameter)
     -r/--register              Register an account
     -t/--token string          Register with a team token (requires parameter)
     -d/--device                Get the devices information and plus traffic quota
@@ -24,7 +24,6 @@ help() {
     -e/--email string          Team Email (requires parameter)
     -m/--masque-register       Register a MASQUE account
     -s/--masque-enroll         Enroll a MASQUE account
-    -g/--config string         MASQUE config file (default: config.json)
     -p/--device-name string    Set device name when registering or enrolling
     -k/--regen-key             Force regenerate key pair during enroll/update
 
@@ -218,8 +217,8 @@ EOF
 update_and_save_config() {
   base_response=$1
 
-  ID=$(echo "$base_response" | sed -E 's/.*"id":\s*"([^"]*)".*/\1/')
-  ACCESS_TOKEN=$(echo "$base_response" | sed -E 's/.*"(token|access_token)":\s*"([^"]*)".*/\2/')
+  ID=$(echo "$base_response" | awk -F '"' '/"id":/{print $4; exit}')
+  ACCESS_TOKEN=$(echo "$base_response" | tr -d '\n' | sed -E 's/.*"(token|access_token)": *"([^"]*)".*/\2/')
 
   # Check if enroll without forced key regeneration
   if [ "$ACTION" = "enroll" ] && [ "$REGEN_KEY" = false ] && [ -n "$PRIVATE_KEY" ]; then
@@ -240,7 +239,7 @@ update_and_save_config() {
           derive_public_key
         fi
       else
-        PRIVATE_KEY=$(echo "$base_response" | sed -E 's/.*"private_key":\s*"([^"]*)".*/\1/')
+        PRIVATE_KEY=$(echo "$base_response" | tr -d '\n' | sed -E 's/.*"private_key": *"([^"]*)".*/\1/')
         if [ -z "$PRIVATE_KEY" ] || [ "$PRIVATE_KEY" = "null" ]; then
           echo "No existing private key found, generating new one..." >&2
           generate_private_key
@@ -272,15 +271,16 @@ update_and_save_config() {
     echo "$RESPONSE" | json_pretty >&2; exit 1
   fi
 
-  # Insert access_token before warp_enabled, then pretty-print
-  RESPONSE=$(sed "s|\"warp_enabled\":|\"token\":\"$ACCESS_TOKEN\",\"warp_enabled\":|" <<<"$RESPONSE")
+  # Insert private_key after key, and access_token, then pretty-print
+  RESPONSE=$(sed -E -e "s|(\"key\":\"[^\"]*\")|\1,\"private_key\":\"$PRIVATE_KEY\"|" \
+    -e "s|\"warp_enabled\":|\"token\":\"$ACCESS_TOKEN\",\"warp_enabled\":|" <<<"$RESPONSE")
   FORMATTED_RESPONSE=$(echo "$RESPONSE" | json_pretty)
 
-  # Save to file if REGISTER_PATH is set
-  if [ -n "$REGISTER_PATH" ]; then
-    [ ! -d "$(dirname "$REGISTER_PATH")" ] && mkdir -p $(dirname "$REGISTER_PATH")
-    echo "$FORMATTED_RESPONSE" > "$REGISTER_PATH"
-    cat $REGISTER_PATH
+  # Save to file if CONFIG_FILE is set
+  if [ -n "$CONFIG_FILE" ]; then
+    [ ! -d "$(dirname "$CONFIG_FILE")" ] && mkdir -p $(dirname "$CONFIG_FILE")
+    echo "$FORMATTED_RESPONSE" > "$CONFIG_FILE"
+    cat $CONFIG_FILE
   else
     echo "$FORMATTED_RESPONSE"
   fi
@@ -467,8 +467,15 @@ device_information() {
   CLIENT_ID=$(sed 's/.*"client_id":"\([^\"]\+\)\".*/\1/' <<<"$RESPONSE")
   RESERVED=$(printf '[%s]' "$(printf '%s' "$CLIENT_ID" | base64 -d | while LC_ALL=C read -rn1 c; do printf "%d, " "'$c"; done | sed 's/, $//')")
 
-  # 2. Insert reserved and token on the compact JSON in one pass, then pretty-print
+  # 2. Read private_key from config file if available
+  PRIVATE_KEY=""
+  if [ -f "$CONFIG_FILE" ]; then
+    PRIVATE_KEY=$(awk -F '"' '/"private_key"/{print $4; exit}' "$CONFIG_FILE")
+  fi
+
+  # 3. Insert private_key after key, reserved and token, then pretty-print
   RESPONSE=$(sed -E \
+    -e "s|(\"key\":\"[^\"]*\")|\1,\"private_key\":\"$PRIVATE_KEY\"|" \
     -e "s|\"client_id\":\"[^\"]*\"|&,\"reserved\":$RESERVED|" \
     -e "s|\"warp_enabled\":|\"token\":\"$TOKEN\",\"warp_enabled\":|" \
     <<<"$RESPONSE")
@@ -600,43 +607,17 @@ get_token() {
   CF_SESSION=$(req "https://${ORGANIZATION}.cloudflareaccess.com/cdn-cgi/access/login/${ORGANIZATION}.cloudflareaccess.com?kid=${KID}" \
     --head \
     --silent \
-    -H 'accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7' \
-    -H 'accept-language: zh-CN,zh;q=0.9' \
-    -H 'cache-control: max-age=0' \
     -H "cookie: CF_AppSession=$CF_APPSESSION" \
-    -H 'dnt: 1' \
-    -H 'priority: u=0, i' \
-    -H 'sec-ch-ua: "Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"' \
-    -H 'sec-ch-ua-mobile: ?0' \
-    -H 'sec-ch-ua-platform: "Linux"' \
-    -H 'sec-fetch-dest: document' \
-    -H 'sec-fetch-mode: navigate' \
-    -H 'sec-fetch-site: none' \
-    -H 'sec-fetch-user: ?1' \
-    -H 'upgrade-insecure-requests: 1' \
     -H 'user-agent: okhttp/3.12.1' |
     awk -F '[=;]' '/CF_Session=/{print $2}' | sed 's/\r//g')
 
   NONCE=$(req "https://${ORGANIZATION}.cloudflareaccess.com/cdn-cgi/access/verify-code/${ORGANIZATION}.cloudflareaccess.com?kid=${KID}" \
     --include \
     --silent \
-    -H 'accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7' \
-    -H 'accept-language: zh-CN,zh;q=0.9' \
-    -H 'cache-control: max-age=0' \
     -H 'content-type: application/x-www-form-urlencoded' \
     -H "cookie: CF_AppSession=$CF_APPSESSION; CF_Session=$CF_SESSION" \
-    -H 'dnt: 1' \
     -H "origin: https://${ORGANIZATION}.cloudflareaccess.com" \
-    -H 'priority: u=0, i' \
     -H "referer: https://${ORGANIZATION}.cloudflareaccess.com/cdn-cgi/access/login/${ORGANIZATION}.cloudflareaccess.com?kid=${KID}" \
-    -H 'sec-ch-ua: "Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"' \
-    -H 'sec-ch-ua-mobile: ?0' \
-    -H 'sec-ch-ua-platform: "Linux"' \
-    -H 'sec-fetch-dest: document' \
-    -H 'sec-fetch-mode: navigate' \
-    -H 'sec-fetch-site: same-origin' \
-    -H 'sec-fetch-user: ?1' \
-    -H 'upgrade-insecure-requests: 1' \
     -H 'user-agent: okhttp/3.12.1' \
     --data-raw "email=${EMAIL}&client_id=&connector_id=&connector_type=&redirect_url=" |
     sed -n '/^location/ s/^location.*&nonce=//p' | sed 's/\r//g')
@@ -654,23 +635,10 @@ get_token() {
       DATA_2=$(req "https://${ORGANIZATION}.cloudflareaccess.com/cdn-cgi/access/callback" \
         --include \
         --silent \
-        -H 'accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7' \
-        -H 'accept-language: zh-CN,zh;q=0.9' \
-        -H 'cache-control: max-age=0' \
         -H 'content-type: application/x-www-form-urlencoded' \
         -H "cookie: CF_AppSession=$CF_APPSESSION; CF_Session=$CF_SESSION" \
-        -H 'dnt: 1' \
         -H "origin: https://${ORGANIZATION}.cloudflareaccess.com" \
-        -H 'priority: u=0, i' \
         -H "referer: https://${ORGANIZATION}.cloudflareaccess.com/cdn-cgi/access/verify-code/${ORGANIZATION}.cloudflareaccess.com?kid=${KID}&nonce=${NONCE}" \
-        -H 'sec-ch-ua: "Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"' \
-        -H 'sec-ch-ua-mobile: ?0' \
-        -H 'sec-ch-ua-platform: "Linux"' \
-        -H 'sec-fetch-dest: document' \
-        -H 'sec-fetch-mode: navigate' \
-        -H 'sec-fetch-site: same-origin' \
-        -H 'sec-fetch-user: ?1' \
-        -H 'upgrade-insecure-requests: 1' \
         -H 'user-agent: okhttp/3.12.1' \
         --data-raw "code=${CODE}&nonce=${NONCE}" | grep -E '^location.*authorized|CF_Authorization=|CF_Device=' | sed 's/\r//g')
     elif [[ "$CODE" =~ ^[Rr] ]]; then
@@ -678,18 +646,8 @@ get_token() {
       req "https://${ORGANIZATION}.cloudflareaccess.com/cdn-cgi/access/resend-code?nonce=${NONCE}" \
         --include \
         --silent \
-        -H 'accept: */*' \
-        -H 'accept-language: zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7' \
-        -H 'cookie: CF_Session=nYTgDfwY1ppmkBmoJ' \
-        -H 'dnt: 1' \
-        -H 'priority: u=1, i' \
-        -H "referer: https://${ORGANIZATION}.cloudflareaccess.com/cdn-cgi/access/verify-code/${ORGANIZATION}.cloudflareaccess.com?kid=${Kid}&nonce=${NONCE}" \
-        -H 'sec-ch-ua: "Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"' \
-        -H 'sec-ch-ua-mobile: ?0' \
-        -H 'sec-ch-ua-platform: "Linux"' \
-        -H 'sec-fetch-dest: empty' \
-        -H 'sec-fetch-mode: cors' \
-        -H 'sec-fetch-site: same-origin' \
+        -H "cookie: CF_AppSession=$CF_APPSESSION; CF_Session=$CF_SESSION" \
+        -H "referer: https://${ORGANIZATION}.cloudflareaccess.com/cdn-cgi/access/verify-code/${ORGANIZATION}.cloudflareaccess.com?kid=${KID}&nonce=${NONCE}" \
         -H 'user-agent: okhttp/3.12.1' >/dev/null 2>&1
     fi
   done
@@ -698,22 +656,8 @@ get_token() {
   CF_DEVICE=$(echo "$DATA_2" | awk -F '[=;]' '/CF_Device=/{print $2}')
 
   TEAM_TOKEN=$(req -i -s "https://${ORGANIZATION}.cloudflareaccess.com/warp" \
-    -H 'accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7' \
-    -H 'accept-language: zh-CN,zh;q=0.9' \
-    -H 'cache-control: no-cache' \
     -H "cookie: CF_AppSession=${CF_APPSESSION}; CF_Authorization=${CF_AUTHORIZATION}; CF_Device=${CF_DEVICE}" \
-    -H 'dnt: 1' \
-    -H 'pragma: no-cache' \
-    -H 'priority: u=0, i' \
     -H "referer: https://${ORGANIZATION}.cloudflareaccess.com/cdn-cgi/access/verify-code/${ORGANIZATION}.cloudflareaccess.com?kid=${KID}" \
-    -H 'sec-ch-ua: "Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"' \
-    -H 'sec-ch-ua-mobile: ?0' \
-    -H 'sec-ch-ua-platform: "Linux"' \
-    -H 'sec-fetch-dest: document' \
-    -H 'sec-fetch-mode: navigate' \
-    -H 'sec-fetch-site: same-origin' \
-    -H 'sec-fetch-user: ?1' \
-    -H 'upgrade-insecure-requests: 1' \
     -H 'user-agent: okhttp/3.12.1' |
     awk -F \' '/location.href/{print $2}' | grep -o "com\.cloudflare\.warp.*")
 
@@ -737,6 +681,7 @@ while [[ $# -ge 1 ]]; do
   -f | --file)
     shift
     REGISTER_PATH="$1"
+    CONFIG_FILE="$1"
     shift
     ;;
   -r | --register)
@@ -804,11 +749,6 @@ while [[ $# -ge 1 ]]; do
   -s | --masque-enroll)
     RUN=masque_enroll_account
     ACTION="enroll"
-    shift
-    ;;
-  -g | --config)
-    shift
-    CONFIG_FILE="$1"
     shift
     ;;
   -p | --device-name)

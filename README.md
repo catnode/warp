@@ -328,7 +328,7 @@ wget -N https://gitlab.com/fscarmen/warp/-/raw/main/api.sh && bash api.sh [optio
   | [option] 变量  | 具体动作说明 |
   | ------------- | ------------- |
   | -h/--help     | 帮助 |
-  | -f/--file     | 保存账户注册信息的文件，支持官方api，client，wgcf 和 warp-go ，不填则手动输入 device id 和 api token |
+  | -f/--file     | 保存账户注册信息的文件，支持官方api，client，wgcf 和 warp-go ，同时作为 MASQUE 配置文件，不填则手动输入 device id 和 api token |
   | -r/--register | 注册账户 |
   | -t/--token    | -r 注册时，使用 team token 注册，快速获取: https://web--public--warp-team-api--coia-mfs4.code.run |
   | -d/--device   | 获取账户注册信息，包括 plus 流量等 |
@@ -341,7 +341,6 @@ wget -N https://gitlab.com/fscarmen/warp/-/raw/main/api.sh && bash api.sh [optio
   | -i/--id       | 显示 cliend id 与 reserved |
   | -m/--masque-register | 注册 MASQUE 账户 |
   | -s/--masque-enroll  | 续期 MASQUE 账户 |
-  | -g/--config          | MASQUE 配置文件 (默认: config.json) |
   | -p/--device-name     | 注册或续期时设置设备名称 |
   | -k/--regen-key       | 续期或更新时强制重新生成密钥对 |
   | -o/--organization string | Team 组织名，通过邮箱验证码自动获取 Team Token 并注册 (需输入参数) |

@@ -363,7 +363,7 @@ wget -N https://gitlab.com/fscarmen/warp/-/raw/main/api.sh && bash api.sh [optio
   | [option] Variable  | Specific action description |
   | ------------- | ------------- |
   | -h/--help     | Help |
-  | -f/--file     | File to save account registration information, supporting official api, client, wgcf and warp-go. If not filled, manually enter device id and api token |
+  | -f/--file     | File to save account registration information, supporting official api, client, wgcf and warp-go. Also used as MASQUE config file. If not filled, manually enter device id and api token |
   | -r/--register | Register account |
   | -t/--token    | When registering with -r, use team token to register, quick access: https://web--public--warp-team-api--coia-mfs4.code.run |
   | -d/--device   | Get account registration information, including plus traffic, etc. |
@@ -376,7 +376,6 @@ wget -N https://gitlab.com/fscarmen/warp/-/raw/main/api.sh && bash api.sh [optio
   | -i/--id       | Display cliend id and reserved |
   | -m/--masque-register | Register a MASQUE account |
   | -s/--masque-enroll  | Enroll an existing MASQUE account |
-  | -g/--config          | MASQUE config file (default: config.json) |
   | -p/--device-name     | Set device name when registering or enrolling |
   | -k/--regen-key       | Force regenerate key pair during enroll/update |
   | -o/--organization string | Team organization name, automatically obtain Team Token via email verification code (requires parameter) |
