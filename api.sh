@@ -213,6 +213,58 @@ EOF
   cat "$CONFIG_FILE"
 }
 
+# ====== Compute reserved from client_id ======
+# The client_id is a base64 encoded string, reserved is the byte value of each character
+# Usage: compute_reserved <client_id>  ->  prints the reserved array on stdout
+compute_reserved() {
+  local CLIENT_ID="$1"
+
+  if [ -z "$CLIENT_ID" ] || [ "$CLIENT_ID" = "null" ]; then
+    return 1
+  fi
+
+  printf '[%s]' "$(printf '%s' "$CLIENT_ID" | base64 -d 2>/dev/null | while LC_ALL=C read -rn1 c; do printf "%d, " "'$c"; done | sed 's/, $//')"
+}
+
+# ====== Enable WARP for the device ======
+# The registration response always has warp_enabled=false, so it must be enabled
+# explicitly through the API. This function is shared by all registration paths.
+# Usage: enable_warp <json>  ->  prints the updated json on stdout
+#        returns 0 on success, 1 on failure
+enable_warp() {
+  local JSON="$1"
+
+  # Already enabled, nothing to do
+  if echo "$JSON" | grep -qE '"warp_enabled"[[:space:]]*:[[:space:]]*true'; then
+    echo "$JSON"
+    return 0
+  fi
+
+  local DEVICE_ID=$(grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$JSON" | head -1 | cut -d\" -f4)
+  local DEVICE_TOKEN=$(grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$JSON" | head -1 | cut -d\" -f4)
+
+  if [ -z "$DEVICE_ID" ] || [ -z "$DEVICE_TOKEN" ]; then
+    echo "Error: Missing device id or token, cannot enable WARP." >&2
+    return 1
+  fi
+
+  local ENABLE_RESPONSE=$(req --silent --request PATCH "https://api.cloudflareclient.com/v0a0/reg/$DEVICE_ID" \
+    --header 'User-Agent: okhttp/3.12.1' \
+    --header 'CF-Client-Version: a-6.10-2158' \
+    --header 'Content-Type: application/json' \
+    --header "Authorization: Bearer $DEVICE_TOKEN" \
+    --data '{"warp_enabled": true}')
+
+  if ! echo "$ENABLE_RESPONSE" | grep -qE '"warp_enabled"[[:space:]]*:[[:space:]]*true'; then
+    echo "Error: Failed to enable WARP, warp_enabled is still false." >&2
+    echo "$ENABLE_RESPONSE" >&2
+    return 1
+  fi
+
+  # Rewrite warp_enabled to true, keep the original json (private_key, token, ...)
+  sed -E 's/("warp_enabled"[[:space:]]*:[[:space:]]*)false/\1true/' <<<"$JSON"
+}
+
 # ====== MASQUE Common logic ======
 update_and_save_config() {
   base_response=$1
@@ -223,7 +275,6 @@ update_and_save_config() {
   # Check if enroll without forced key regeneration
   if [ "$ACTION" = "enroll" ] && [ "$REGEN_KEY" = false ] && [ -n "$PRIVATE_KEY" ]; then
     # During enroll, reuse existing PRIVATE_KEY if not forced to regenerate
-    echo "Using existing private/public key pair for enrollment." >&2
     if [ -z "$PUBLIC_KEY" ]; then
       derive_public_key
     fi
@@ -274,7 +325,22 @@ update_and_save_config() {
   # Insert private_key after key, and access_token, then pretty-print
   RESPONSE=$(sed -E -e "s|(\"key\":\"[^\"]*\")|\1,\"private_key\":\"$PRIVATE_KEY\"|" \
     -e "s|\"warp_enabled\":|\"token\":\"$ACCESS_TOKEN\",\"warp_enabled\":|" <<<"$RESPONSE")
+
+  # Insert reserved computed from client_id, the API omits it
+  local CLIENT_ID=$(grep -oE '"client_id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$RESPONSE" | head -1 | cut -d\" -f4)
+  local RESERVED=$(compute_reserved "$CLIENT_ID")
+  if [ -n "$RESERVED" ] && ! grep -q '"reserved"' <<<"$RESPONSE"; then
+    RESPONSE=$(sed -E "s|\"client_id\":\"[^\"]*\"|&,\"reserved\":$RESERVED|" <<<"$RESPONSE")
+  fi
+
   FORMATTED_RESPONSE=$(echo "$RESPONSE" | json_pretty)
+
+  # Enable WARP, the registration response has warp_enabled=false
+  local ENABLED_RESPONSE
+  ENABLED_RESPONSE=$(enable_warp "$FORMATTED_RESPONSE")
+  if [ $? -eq 0 ]; then
+    FORMATTED_RESPONSE="$ENABLED_RESPONSE"
+  fi
 
   # Save to file if CONFIG_FILE is set
   if [ -n "$CONFIG_FILE" ]; then
@@ -288,7 +354,6 @@ update_and_save_config() {
 
 # ====== MASQUE Register ======
 masque_register_account() {
-  echo "Registering new MASQUE account..." >&2
   generate_private_key
   derive_public_key
   generate_device_ids
@@ -319,7 +384,6 @@ masque_register_account() {
 
 # ====== MASQUE Enroll ======
 masque_enroll_account() {
-  echo "Enrolling existing MASQUE account..." >&2
   if [ ! -f "$CONFIG_FILE" ]; then
     echo "Config file not found. Please register first." >&2
     exit 1
@@ -382,6 +446,17 @@ fetch_account_information() {
   fi
 }
 
+# Output account information, save to file if REGISTER_PATH is set
+output_account() {
+  if [ -n "$REGISTER_PATH" ]; then
+    [ ! -d "$(dirname "$REGISTER_PATH")" ] && mkdir -p $(dirname "$REGISTER_PATH")
+    echo "$ACCOUNT" >$REGISTER_PATH 2>&1
+    cat $REGISTER_PATH
+  else
+    echo "$ACCOUNT"
+  fi
+}
+
 # Register WARP account
 register_account() {
   if [ -x "$(type -p wg)" ]; then
@@ -402,8 +477,8 @@ register_account() {
   fi
 
   if grep -q . <<<"$PRIVATE_KEY" && grep -q . <<<"$PUBLIC_KEY"; then
-    INSTALL_ID=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 22)
-    FCM_TOKEN="${INSTALL_ID}:APA91b$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 134)"
+    INSTALL_ID=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 22)
+    FCM_TOKEN="${INSTALL_ID}:APA91b$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 134)"
 
     until grep -q 'account' <<<"$ACCOUNT"; do
       [ "$ACCOUNT" = 'error code: 1015' ] && sleep 10
@@ -415,37 +490,38 @@ register_account() {
         --header 'CF-Client-Version: a-6.10-2158' \
         --header 'Content-Type: application/json' \
         --header "Cf-Access-Jwt-Assertion: $(sed 's/.*?token=//' <<<"$TEAM_TOKEN")" \
-        --data '{"key":"'${PUBLIC_KEY}'","install_id":"'${INSTALL_ID}'","fcm_token":"'${FCM_TOKEN}'","tos":"'$(date +"%Y-%m-%dT%H:%M:%S.000Z")'","model":"PC","serial_number":"'${INSTALL_ID}'","locale":"zh_CN"}')
+        --data '{"key":"'${PUBLIC_KEY}'","install_id":"'${INSTALL_ID}'","fcm_token":"'${FCM_TOKEN}'","tos":"'$(date +"%Y-%m-%dT%H:%M:%S.000Z")'","model":"PC","serial_number":"'${INSTALL_ID}'","locale":"en-US"}')
     done
 
-    CLIENT_ID=$(sed 's/.*"client_id":"\([^\"]\+\)\".*/\1/' <<<"$ACCOUNT")
-    RESERVED=$(printf '[%s]' "$(printf '%s' "$CLIENT_ID" | base64 -d | while LC_ALL=C read -rn1 c; do printf "%d, " "'$c"; done | sed 's/, $//')")
+    CLIENT_ID=$(grep -oE '"client_id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$ACCOUNT" | head -1 | cut -d\" -f4)
+    RESERVED=$(compute_reserved "$CLIENT_ID")
 
     # 1. Flatten the network response to a single-line compact JSON
     ACCOUNT=$(tr -d '\r\n' <<<"$ACCOUNT")
 
-    # 2. Insert private_key in one pass; also add reserved if the API omits it
-    if grep -q '"reserved"' <<<"$ACCOUNT"; then
-      ACCOUNT=$(sed "s|\"key\":\"[^\"]*\"|&,\"private_key\":\"$PRIVATE_KEY\"|" <<<"$ACCOUNT")
-    else
-      ACCOUNT=$(sed -E \
-        -e "s|\"key\":\"[^\"]*\"|&,\"private_key\":\"$PRIVATE_KEY\"|" \
-        -e "s|\"client_id\":\"[^\"]*\"|&,\"reserved\":$RESERVED|" \
-        <<<"$ACCOUNT")
-    fi
+    # 2. Insert private_key in one pass; also add reserved computed from client_id
+    ACCOUNT=$(sed -E \
+      -e "s|\"key\":\"[^\"]*\"|&,\"private_key\":\"$PRIVATE_KEY\"|" \
+      -e "s|\"client_id\":\"[^\"]*\"|&,\"reserved\":$RESERVED|" \
+      <<<"$ACCOUNT")
 
     # 3. Pretty-print with json_pretty and output
     ACCOUNT=$(json_pretty 2>&1 <<<"$ACCOUNT")
+
+    # 4. The registration response has warp_enabled=false, enable it explicitly
+    local ENABLED_RESPONSE
+    ENABLED_RESPONSE=$(enable_warp "$ACCOUNT")
+    if [ $? -eq 0 ]; then
+      ACCOUNT="$ENABLED_RESPONSE"
+    else
+      # Output the registered account anyway, so that the caller does not lose it
+      output_account
+      exit 1
+    fi
   fi
 
   grep -q 'error' <<<"$ACCOUNT" && echo " Failed to register an account. " && exit 1
-  if [ -n "$REGISTER_PATH" ]; then
-    [ ! -d "$(dirname "$REGISTER_PATH")" ] && mkdir -p $(dirname "$REGISTER_PATH")
-    echo "$ACCOUNT" >$REGISTER_PATH 2>&1
-    cat $REGISTER_PATH
-  else
-    echo "$ACCOUNT"
-  fi
+  output_account
 
   exit 0
 }
@@ -464,8 +540,8 @@ device_information() {
     --header "Authorization: Bearer ${TOKEN}")
 
   # 1. Extract client_id and compute reserved
-  CLIENT_ID=$(sed 's/.*"client_id":"\([^\"]\+\)\".*/\1/' <<<"$RESPONSE")
-  RESERVED=$(printf '[%s]' "$(printf '%s' "$CLIENT_ID" | base64 -d | while LC_ALL=C read -rn1 c; do printf "%d, " "'$c"; done | sed 's/, $//')")
+  CLIENT_ID=$(grep -oE '"client_id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$RESPONSE" | head -1 | cut -d\" -f4)
+  RESERVED=$(compute_reserved "$CLIENT_ID")
 
   # 2. Read private_key from config file if available
   PRIVATE_KEY=""
@@ -580,7 +656,7 @@ decode_reserved() {
     fetch_client_id=$(device_information)
     CLIENT_ID=$(expr " $fetch_client_id" | awk -F'"' '/client_id/{print $4}')
   }
-  RESERVED=$(printf '[%s]' "$(printf '%s' "$CLIENT_ID" | base64 -d | while LC_ALL=C read -rn1 c; do printf "%d, " "'$c"; done | sed 's/, $//')")
+  RESERVED=$(compute_reserved "$CLIENT_ID")
 
   echo -e "client id: $CLIENT_ID\nreserved : $RESERVED"
 }
