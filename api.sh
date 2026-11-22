@@ -214,7 +214,8 @@ EOF
 }
 
 # ====== Compute reserved from client_id ======
-# The client_id is a base64 encoded string, reserved is the byte value of each character
+# The client_id is a base64 encoded string, reserved is the byte value of each byte.
+# Read with a NUL delimiter so zero bytes are preserved wherever they occur.
 # Usage: compute_reserved <client_id>  ->  prints the reserved array on stdout
 compute_reserved() {
   local CLIENT_ID="$1"
@@ -223,7 +224,28 @@ compute_reserved() {
     return 1
   fi
 
-  printf '[%s]' "$(printf '%s' "$CLIENT_ID" | base64 -d 2>/dev/null | while LC_ALL=C read -rn1 c; do printf "%d, " "'$c"; done | sed 's/, $//')"
+  local LC_ALL=C
+  local c value
+  local -i first=1
+
+  printf '['
+  while IFS= read -r -d '' -n 1 c; do
+    if [ -z "$c" ]; then
+      value=0
+    else
+      printf -v value '%d' "'$c"
+      # glibc may report the byte as a negative value and musl encodes
+      # it as a 0xdf80-0xdfff code unit; both normalize to the byte.
+      value=$((value & 255))
+    fi
+    if (( first )); then
+      first=0
+    else
+      printf ', '
+    fi
+    printf '%d' "$value"
+  done < <(printf '%s' "$CLIENT_ID" | base64 -d 2>/dev/null)
+  printf ']'
 }
 
 # ====== Enable WARP for the device ======
