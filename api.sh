@@ -10,25 +10,67 @@ help() {
    bash api.sh
     -h/--help                  help
     -f/--file string           Account info / MASQUE config file (requires parameter)
-    -r/--register              Register an account
-    -t/--token string          Register with a team token (requires parameter)
+    -r/--register              Register a WireGuard account
+    -t/--token string          Register with a Zero Trust team token (requires parameter)
     -d/--device                Get the devices information and plus traffic quota
     -a/--app                   Fetch App information
-    -b/--bind                  Get the account blinding devices
-    -n/--name string           Change the device name (requires parameter)
+    -b/--bind                  Get the account binding devices
+    -n/--name string           Set or change the device name (requires parameter)
     -l/--license string        Change the license (requires parameter)
-    -u/--unbind                Unbine a device from the account
-    -c/--cancle                Cancle the account
+    -u/--unbind                Unbind a device from the account
+    -c/--cancle                Cancel the account
     -i/--id                    Show the client id and reserved
     -o/--organization string   Team Organization (requires parameter)
     -e/--email string          Team Email (requires parameter)
-    -m/--masque-register       Register a MASQUE account
-    -s/--masque-enroll         Enroll a MASQUE account
-    -p/--device-name string    Set device name when registering or enrolling
+    -m/--masque-register       Register a MASQUE device
+    -s/--masque-enroll         Re-enroll an existing MASQUE device to refresh its key, name and tunnel config (requires device token)
+    -p/--device-name string    Set device name when registering or enrolling (requires parameter)
     -k/--regen-key             Force regenerate key pair during enroll/update
+
+ Examples:
+   # Register
+   bash api.sh --register
+   bash api.sh --register --name <device name>
+   bash api.sh --register --token <team token> --name <device name>
+
+   # Register with MASQUE
+   bash api.sh --masque-register
+   bash api.sh --masque-register --name <device name>
+   bash api.sh --masque-register --token <team token> --name <device name>
+
+   # Enroll / update an existing MASQUE device
+   bash api.sh --masque-enroll --file config.json
+   bash api.sh --masque-enroll --name <device name> --file config.json
+   bash api.sh --masque-enroll --regen-key --file config.json
+
+   # Device information
+   bash api.sh --device --file config.json
+   bash api.sh --app --file config.json
+   bash api.sh --bind --file config.json
+   bash api.sh --id --file config.json
+
+   # Device management
+   bash api.sh --name <device name> --file config.json
+   bash api.sh --license <license> --file config.json
+   bash api.sh --unbind --file config.json
+   bash api.sh --cancle --file config.json
+
+   # Zero Trust team token
+   bash api.sh --organization <organization> --email <email>
+   bash api.sh --organization <organization> --email <email> --token <team token>
 
 EOF
 }
+
+# ====== Cloudflare WARP client API configuration ======
+# Centralized so an upstream client-version change only needs one edit.
+CF_API_BASE="https://api.cloudflareclient.com/v0a5641"
+CF_CLIENT_VERSION="a-6.38.9-5641"
+CF_USER_AGENT="1.1.1.1/6.38.9-5641 (Android 16.0.0)"
+
+# ====== MASQUE SNI ======
+CONSUMER_MASQUE_SNI="consumer-masque.cloudflareclient.com"
+ZERO_TRUST_MASQUE_SNI="zt-masque.cloudflareclient.com"
 
 # ====== HTTP helper: curl preferred, wget fallback ======
 req() {
@@ -160,6 +202,17 @@ json_pretty() {
     }' | sed '/^[[:space:]]*$/d'
 }
 
+# ====== JSON helper: escape a string for direct JSON embedding ======
+json_escape() {
+  local value="$1"
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//$'\n'/\\n}
+  value=${value//$'\r'/\\r}
+  value=${value//$'\t'/\\t}
+  printf '%s' "$value"
+}
+
 # ====== MASQUE Key generation helpers ======
 generate_private_key() {
   PRIVATE_KEY=$(openssl ecparam -name prime256v1 -genkey -noout -outform DER | base64 --wrap=0)
@@ -171,8 +224,10 @@ derive_public_key() {
 }
 
 generate_device_ids() {
-  INSTALL_ID=$(head -c 16 /dev/urandom | base32 | awk '{print tolower(substr($0, 1, 22))}')
-  FCM_TOKEN=$(head -c 16 /dev/urandom | base32 | awk '{print tolower(substr($0, 1, 22))}')
+  # Use the same secure Base32-style charset as the Worker implementation and
+  # avoid relying on a specific base32(1) implementation.
+  INSTALL_ID=$(LC_ALL=C tr -dc 'a-z2-7' </dev/urandom | head -c 22)
+  FCM_TOKEN=$(LC_ALL=C tr -dc 'a-z2-7' </dev/urandom | head -c 22)
 }
 
 # ====== MASQUE Process API Response ======
@@ -248,51 +303,65 @@ compute_reserved() {
   printf ']'
 }
 
-# ====== Enable WARP for the device ======
-# The registration response always has warp_enabled=false, so it must be enabled
-# explicitly through the API. This function is shared by all registration paths.
-# Usage: enable_warp <json>  ->  prints the updated json on stdout
-#        returns 0 on success, 1 on failure
-enable_warp() {
-  local JSON="$1"
-
-  # Already enabled, nothing to do
-  if echo "$JSON" | grep -qE '"warp_enabled"[[:space:]]*:[[:space:]]*true'; then
-    echo "$JSON"
-    return 0
-  fi
-
-  local DEVICE_ID=$(grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$JSON" | head -1 | cut -d\" -f4)
-  local DEVICE_TOKEN=$(grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$JSON" | head -1 | cut -d\" -f4)
-
-  if [ -z "$DEVICE_ID" ] || [ -z "$DEVICE_TOKEN" ]; then
-    echo "Error: Missing device id or token, cannot enable WARP." >&2
-    return 1
-  fi
-
-  local ENABLE_RESPONSE=$(req --silent --request PATCH "https://api.cloudflareclient.com/v0a0/reg/$DEVICE_ID" \
-    --header 'User-Agent: okhttp/3.12.1' \
-    --header 'CF-Client-Version: a-6.10-2158' \
-    --header 'Content-Type: application/json' \
-    --header "Authorization: Bearer $DEVICE_TOKEN" \
-    --data '{"warp_enabled": true}')
-
-  if ! echo "$ENABLE_RESPONSE" | grep -qE '"warp_enabled"[[:space:]]*:[[:space:]]*true'; then
-    echo "Error: Failed to enable WARP, warp_enabled is still false." >&2
-    echo "$ENABLE_RESPONSE" >&2
-    return 1
-  fi
-
-  # Rewrite warp_enabled to true, keep the original json (private_key, token, ...)
-  sed -E 's/("warp_enabled"[[:space:]]*:[[:space:]]*)false/\1true/' <<<"$JSON"
+# ====== MASQUE Common logic ======
+# A managed Zero Trust device is identified by managed/organization fields in
+# the account object or at the top level of the response.
+is_zero_trust_device() {
+  local response="$1"
+  echo "$response" | grep -qE '"account"[[:space:]]*:[[:space:]]*\{[^}]*"(managed|organization)"[[:space:]]*:[[:space:]]*"[^"]+"' \
+    || echo "$response" | grep -qE '"(managed|organization)"[[:space:]]*:[[:space:]]*"[^"]+"'
 }
 
-# ====== MASQUE Common logic ======
 update_and_save_config() {
   base_response=$1
 
   ID=$(echo "$base_response" | awk -F '"' '/"id":/{print $4; exit}')
-  ACCESS_TOKEN=$(echo "$base_response" | tr -d '\n' | sed -E 's/.*"(token|access_token)": *"([^"]*)".*/\2/')
+  ACCESS_TOKEN=$(echo "$base_response" | tr -d '\n' | grep -oE '"(token|access_token)"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | cut -d'"' -f4)
+
+  # Enroll (PATCH /reg/<id>) authenticates with the device access token that
+  # was issued by the original registration. Managed Zero Trust registrations
+  # do not expose it, so fail locally instead of sending an empty Bearer.
+  if [ "$ACTION" = "enroll" ] && { [ -z "$ACCESS_TOKEN" ] || [ "$ACCESS_TOKEN" = "null" ]; }; then
+    echo "Error: Missing device access token in config file; cannot enroll." >&2
+    echo "Hint: The token is only returned by the initial registration response." >&2
+    echo "Hint: For Zero Trust, read api_token from the official client /var/lib/cloudflare-warp/reg.json and save it as token or access_token." >&2
+    exit 1
+  fi
+
+  # A direct MASQUE registration already returns the MASQUE configuration, so
+  # no follow-up PATCH is needed. Managed Zero Trust accounts do not have a
+  # device-level warp_enabled field; their tunnel state is controlled by the
+  # organization profile, so keep the server response exactly as it is.
+  if [ "$ACTION" = "register" ] \
+    && echo "$base_response" | grep -q '"tunnel_type"[[:space:]]*:[[:space:]]*"masque"' \
+    && { echo "$base_response" | grep -qE '"(managed|organization)"[[:space:]]*:[[:space:]]*"[^"]+"' \
+      || echo "$base_response" | grep -q '"warp_enabled"'; }; then
+    local REGISTER_CLIENT_ID REGISTER_RESERVED
+    REGISTER_CLIENT_ID=$(grep -oE '"client_id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$base_response" | head -1 | cut -d\" -f4)
+    REGISTER_RESERVED=$(compute_reserved "$REGISTER_CLIENT_ID")
+    if [ -n "$REGISTER_RESERVED" ] && ! grep -q '"reserved"' <<<"$base_response"; then
+      base_response=$(sed -E "s|\"client_id\":\"[^\"]*\"|&,\"reserved\":$REGISTER_RESERVED|" <<<"$base_response")
+    fi
+    # Insert private_key right after key, matching the WireGuard layout.
+    if [ -n "$PRIVATE_KEY" ] && ! grep -q '"private_key"' <<<"$base_response"; then
+      base_response=$(sed -E "s|(\"key\":\"[^\"]*\")|\1,\"private_key\":\"$PRIVATE_KEY\"|" <<<"$base_response")
+    fi
+    # Append the MASQUE SNI, distinguishing managed Zero Trust from consumer.
+    local REGISTER_SNI="$CONSUMER_MASQUE_SNI"
+    if is_zero_trust_device "$base_response"; then
+      REGISTER_SNI="$ZERO_TRUST_MASQUE_SNI"
+    fi
+    base_response="${base_response%\}},\"sni\":\"$REGISTER_SNI\"}"
+    FORMATTED_RESPONSE=$(echo "$base_response" | json_pretty)
+    if [ -n "$CONFIG_FILE" ]; then
+      [ ! -d "$(dirname "$CONFIG_FILE")" ] && mkdir -p "$(dirname "$CONFIG_FILE")"
+      echo "$FORMATTED_RESPONSE" > "$CONFIG_FILE"
+      cat "$CONFIG_FILE"
+    else
+      echo "$FORMATTED_RESPONSE"
+    fi
+    return 0
+  fi
 
   # Check if enroll without forced key regeneration
   if [ "$ACTION" = "enroll" ] && [ "$REGEN_KEY" = false ] && [ -n "$PRIVATE_KEY" ]; then
@@ -302,7 +371,7 @@ update_and_save_config() {
     fi
   else
     # Other cases (register or forced regeneration)
-    if [ "$REGEN_KEY" = true ] || [ -n "$DEVICE_NAME" ]; then
+    if [ "$REGEN_KEY" = true ]; then
       echo "Generating new key pair..." >&2
       generate_private_key
       derive_public_key
@@ -324,13 +393,13 @@ update_and_save_config() {
 
   REQUEST_DATA="{\"key\":\"$PUBLIC_KEY\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\""
   if [ -n "$DEVICE_NAME" ]; then
-    REQUEST_DATA+=",\"name\":\"$DEVICE_NAME\""
+    REQUEST_DATA+=",\"name\":\"$(json_escape "$DEVICE_NAME")\""
   fi
   REQUEST_DATA+="}"
 
-  RESPONSE=$(req --silent --request PATCH "https://api.cloudflareclient.com/v0a4471/reg/$ID" \
-    --header "User-Agent: WARP for Android" \
-    --header "CF-Client-Version: a-6.35-4471" \
+  RESPONSE=$(req --silent --request PATCH "$CF_API_BASE/reg/$ID" \
+    --header "User-Agent: $CF_USER_AGENT" \
+    --header "CF-Client-Version: $CF_CLIENT_VERSION" \
     --header "Content-Type: application/json; charset=UTF-8" \
     --header "Authorization: Bearer $ACCESS_TOKEN" \
     --data "$REQUEST_DATA")
@@ -346,8 +415,7 @@ update_and_save_config() {
 
   # Insert private_key after key, and access_token, then pretty-print
   RESPONSE=$(sed -E -e "s|(\"key\":\"[^\"]*\")|\1,\"private_key\":\"$PRIVATE_KEY\"|" \
-    -e "s|\"warp_enabled\":|\"token\":\"$ACCESS_TOKEN\",\"warp_enabled\":|" <<<"$RESPONSE")
-
+    -e "s|(\"id\":\"[^\"]*\")|\1,\"token\":\"$ACCESS_TOKEN\"|" <<<"$RESPONSE")
   # Insert reserved computed from client_id, the API omits it
   local CLIENT_ID=$(grep -oE '"client_id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$RESPONSE" | head -1 | cut -d\" -f4)
   local RESERVED=$(compute_reserved "$CLIENT_ID")
@@ -355,14 +423,14 @@ update_and_save_config() {
     RESPONSE=$(sed -E "s|\"client_id\":\"[^\"]*\"|&,\"reserved\":$RESERVED|" <<<"$RESPONSE")
   fi
 
-  FORMATTED_RESPONSE=$(echo "$RESPONSE" | json_pretty)
-
-  # Enable WARP, the registration response has warp_enabled=false
-  local ENABLED_RESPONSE
-  ENABLED_RESPONSE=$(enable_warp "$FORMATTED_RESPONSE")
-  if [ $? -eq 0 ]; then
-    FORMATTED_RESPONSE="$ENABLED_RESPONSE"
+  # Append the MASQUE SNI, distinguishing managed Zero Trust from consumer.
+  local ENROLL_SNI="$CONSUMER_MASQUE_SNI"
+  if is_zero_trust_device "$RESPONSE"; then
+    ENROLL_SNI="$ZERO_TRUST_MASQUE_SNI"
   fi
+  RESPONSE="${RESPONSE%\}},\"sni\":\"$ENROLL_SNI\"}"
+
+  FORMATTED_RESPONSE=$(echo "$RESPONSE" | json_pretty)
 
   # Save to file if CONFIG_FILE is set
   if [ -n "$CONFIG_FILE" ]; then
@@ -376,21 +444,30 @@ update_and_save_config() {
 
 # ====== MASQUE Register ======
 masque_register_account() {
+  # Register directly with the P-256 key. The response contains the MASQUE
+  # tunnel configuration, so no separate WireGuard registration step and no
+  # follow-up enrollment request are required.
   generate_private_key
   derive_public_key
   generate_device_ids
 
-  RESPONSE=$(req --silent --request POST "https://api.cloudflareclient.com/v0a4471/reg" \
+  local REGISTER_DATA="{\"key\":\"$PUBLIC_KEY\",\"install_id\":\"$INSTALL_ID\",\"fcm_token\":\"$FCM_TOKEN\",\"type\":\"Android\",\"locale\":\"en-US\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\""
+  # Managed Zero Trust accounts have no device-level warp_enabled switch; their
+  # tunnel state is controlled by the organization profile, so do not send it.
+  if [ -z "$TEAM_TOKEN" ]; then
+    REGISTER_DATA+=",\"warp_enabled\":true"
+  fi
+  if [ -n "$DEVICE_NAME" ]; then
+    REGISTER_DATA+=",\"name\":\"$(json_escape "$DEVICE_NAME")\""
+  fi
+  REGISTER_DATA+="}"
+
+  RESPONSE=$(req --silent --request POST "$CF_API_BASE/reg" \
+    --header "User-Agent: $CF_USER_AGENT" \
+    --header "CF-Client-Version: $CF_CLIENT_VERSION" \
     --header "Content-Type: application/json" \
-    --data '{
-      "key": "'"$PRIVATE_KEY"'",
-      "install_id": "'"$INSTALL_ID"'",
-      "fcm_token": "'"$FCM_TOKEN"'",
-      "type": "Android",
-      "locale": "en-US",
-      "key_type": "secp256r1",
-      "tunnel_type": "masque"
-    }')
+    --header "Cf-Access-Jwt-Assertion: $(sed 's/.*?token=//' <<<"$TEAM_TOKEN")" \
+    --data "$REGISTER_DATA")
 
   if ! json_is_valid <<<"$RESPONSE"; then
     echo "Error: API response not valid JSON" >&2
@@ -414,11 +491,17 @@ masque_enroll_account() {
   BASE_RESPONSE=$(cat "$CONFIG_FILE")
   PRIVATE_KEY=$(echo "$BASE_RESPONSE" | awk -F '"' '/"private_key"/{print $4}')
   if [ -z "$PRIVATE_KEY" ] || [ "$PRIVATE_KEY" = "null" ]; then
-    echo "Private key found in config file. Please check if it is valid." >&2
+    echo "Error: Private key not found in config file. Please check if it is valid." >&2
     exit 1
   fi
 
-  [ "$REGEN_KEY" = false ] && derive_public_key
+  if [ "$REGEN_KEY" = false ]; then
+    derive_public_key
+  else
+    echo "Generating new key pair..." >&2
+    generate_private_key
+    derive_public_key
+  fi
 
   update_and_save_config "$BASE_RESPONSE"
 }
@@ -433,7 +516,7 @@ fetch_account_information() {
 
     elif grep -q 'client_id' $REGISTER_PATH; then
       ID=$(awk -F '"' '/"id"/ {print $4; exit}' "$REGISTER_PATH")
-      TOKEN=$(awk -F '"' '/"token"/ {print $4; exit}' "$REGISTER_PATH")
+      TOKEN=$(awk -F '"' '/"(token|access_token)"/ {print $4; exit}' "$REGISTER_PATH")
       CLIENT_ID=$(awk -F '"' '/client_id/ {print $4; exit}' "$REGISTER_PATH")
 
     elif grep -q 'registration_id' $REGISTER_PATH; then
@@ -499,20 +582,30 @@ register_account() {
   fi
 
   if grep -q . <<<"$PRIVATE_KEY" && grep -q . <<<"$PUBLIC_KEY"; then
-    INSTALL_ID=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 22)
-    FCM_TOKEN="${INSTALL_ID}:APA91b$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 134)"
+    INSTALL_ID=$(LC_ALL=C tr -dc 'a-z2-7' </dev/urandom | head -c 22)
+    FCM_TOKEN="${INSTALL_ID}:APA91b$(LC_ALL=C tr -dc 'a-z2-7' </dev/urandom | head -c 134)"
 
     until grep -q 'account' <<<"$ACCOUNT"; do
       [ "$ACCOUNT" = 'error code: 1015' ] && sleep 10
-      ACCOUNT=$(req --request POST 'https://api.cloudflareclient.com/v0a2158/reg' \
+      local REGISTER_DATA="{\"key\":\"$PUBLIC_KEY\",\"install_id\":\"$INSTALL_ID\",\"fcm_token\":\"$FCM_TOKEN\",\"tos\":\"$(date +"%Y-%m-%dT%H:%M:%S.000Z")\",\"model\":\"PC\",\"serial_number\":\"$INSTALL_ID\",\"locale\":\"en-US\",\"os_version\":\"16.0.0\",\"key_type\":\"curve25519\",\"tunnel_type\":\"wireguard\""
+      # Managed Zero Trust accounts have no device-level warp_enabled switch;
+      # their tunnel state is controlled by the organization profile.
+      if [ -z "$TEAM_TOKEN" ]; then
+        REGISTER_DATA+=",\"warp_enabled\":true"
+      fi
+      if [ -n "$DEVICE_NAME" ]; then
+        REGISTER_DATA+=",\"name\":\"$(json_escape "$DEVICE_NAME")\""
+      fi
+      REGISTER_DATA+="}"
+      ACCOUNT=$(req --request POST "$CF_API_BASE/reg" \
         --silent \
         --location \
         --tlsv1.3 \
-        --header 'User-Agent: okhttp/3.12.1' \
-        --header 'CF-Client-Version: a-6.10-2158' \
+        --header "User-Agent: $CF_USER_AGENT" \
+        --header "CF-Client-Version: $CF_CLIENT_VERSION" \
         --header 'Content-Type: application/json' \
         --header "Cf-Access-Jwt-Assertion: $(sed 's/.*?token=//' <<<"$TEAM_TOKEN")" \
-        --data '{"key":"'${PUBLIC_KEY}'","install_id":"'${INSTALL_ID}'","fcm_token":"'${FCM_TOKEN}'","tos":"'$(date +"%Y-%m-%dT%H:%M:%S.000Z")'","model":"PC","serial_number":"'${INSTALL_ID}'","locale":"en-US"}')
+        --data "$REGISTER_DATA")
     done
 
     CLIENT_ID=$(grep -oE '"client_id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$ACCOUNT" | head -1 | cut -d\" -f4)
@@ -529,17 +622,6 @@ register_account() {
 
     # 3. Pretty-print with json_pretty and output
     ACCOUNT=$(json_pretty 2>&1 <<<"$ACCOUNT")
-
-    # 4. The registration response has warp_enabled=false, enable it explicitly
-    local ENABLED_RESPONSE
-    ENABLED_RESPONSE=$(enable_warp "$ACCOUNT")
-    if [ $? -eq 0 ]; then
-      ACCOUNT="$ENABLED_RESPONSE"
-    else
-      # Output the registered account anyway, so that the caller does not lose it
-      output_account
-      exit 1
-    fi
   fi
 
   grep -q 'error' <<<"$ACCOUNT" && echo " Failed to register an account. " && exit 1
@@ -553,11 +635,17 @@ device_information() {
   [ "$#" = 2 ] && ID="$1" && TOKEN="$2"
   [[ -z "$ID" && -z "$TOKEN" ]] && fetch_account_information
 
-  RESPONSE=$(req --request GET "https://api.cloudflareclient.com/v0a2158/reg/${ID}" \
+  if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
+    echo "Error: Missing device access token for this device." >&2
+    echo "Hint: Managed Zero Trust devices do not expose a device token for /reg operations." >&2
+    return 1
+  fi
+
+  RESPONSE=$(req --request GET "$CF_API_BASE/reg/${ID}" \
     --silent \
     --location \
-    --header 'User-Agent: okhttp/3.12.1' \
-    --header 'CF-Client-Version: a-6.10-2158' \
+    --header "User-Agent: $CF_USER_AGENT" \
+    --header "CF-Client-Version: $CF_CLIENT_VERSION" \
     --header 'Content-Type: application/json' \
     --header "Authorization: Bearer ${TOKEN}")
 
@@ -575,7 +663,7 @@ device_information() {
   RESPONSE=$(sed -E \
     -e "s|(\"key\":\"[^\"]*\")|\1,\"private_key\":\"$PRIVATE_KEY\"|" \
     -e "s|\"client_id\":\"[^\"]*\"|&,\"reserved\":$RESERVED|" \
-    -e "s|\"warp_enabled\":|\"token\":\"$TOKEN\",\"warp_enabled\":|" \
+    -e "s|(\"id\":\"[^\"]*\")|\1,\"token\":\"$TOKEN\"|" \
     <<<"$RESPONSE")
   echo "$RESPONSE" | json_pretty
 }
@@ -584,11 +672,11 @@ device_information() {
 app_information() {
   [[ -z "$ID" && -z "$TOKEN" ]] && fetch_account_information
 
-  req --request GET "https://api.cloudflareclient.com/v0a2158/client_config" \
+  req --request GET "$CF_API_BASE/client_config" \
     --silent \
     --location \
-    --header 'User-Agent: okhttp/3.12.1' \
-    --header 'CF-Client-Version: a-6.10-2158' \
+    --header "User-Agent: $CF_USER_AGENT" \
+    --header "CF-Client-Version: $CF_CLIENT_VERSION" \
     --header 'Content-Type: application/json' \
     --header "Authorization: Bearer ${TOKEN}" |
     json_pretty
@@ -598,11 +686,17 @@ app_information() {
 account_binding_devices() {
   [[ -z "$ID" && -z "$TOKEN" ]] && fetch_account_information
 
-  req --request GET "https://api.cloudflareclient.com/v0a2158/reg/${ID}/account/devices" \
+  if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
+    echo "Error: Missing device access token for this device." >&2
+    echo "Hint: Managed Zero Trust devices do not expose a device token for /reg operations." >&2
+    return 1
+  fi
+
+  req --request GET "$CF_API_BASE/reg/${ID}/account/devices" \
     --silent \
     --location \
-    --header 'User-Agent: okhttp/3.12.1' \
-    --header 'CF-Client-Version: a-6.10-2158' \
+    --header "User-Agent: $CF_USER_AGENT" \
+    --header "CF-Client-Version: $CF_CLIENT_VERSION" \
     --header 'Content-Type: application/json' \
     --header "Authorization: Bearer ${TOKEN}" |
     json_pretty
@@ -612,11 +706,17 @@ account_binding_devices() {
 change_device_name() {
   [[ -z "$ID" && -z "$TOKEN" ]] && fetch_account_information
 
-  req --request PATCH "https://api.cloudflareclient.com/v0a2158/reg/${ID}" \
+  if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
+    echo "Error: Missing device access token. Managed Zero Trust devices do not expose a device token for /reg operations." >&2
+    echo "Hint: Change the device name in Zero Trust Dashboard > Team & Resources > Devices." >&2
+    return 1
+  fi
+
+  req --request PATCH "$CF_API_BASE/reg/${ID}" \
     --silent \
     --location \
-    --header 'User-Agent: okhttp/3.12.1' \
-    --header 'CF-Client-Version: a-6.10-2158' \
+    --header "User-Agent: $CF_USER_AGENT" \
+    --header "CF-Client-Version: $CF_CLIENT_VERSION" \
     --header 'Content-Type: application/json' \
     --header "Authorization: Bearer ${TOKEN}" \
     --data '{"name":"'$DEVICE_NAME'"}' |
@@ -628,11 +728,11 @@ change_license() {
   [ "$#" = 3 ] && ID="$1" && TOKEN="$2" && LICENSE="$3"
   [[ -z "$ID" && -z "$TOKEN" ]] && fetch_account_information
 
-  req --request PUT "https://api.cloudflareclient.com/v0a2158/reg/${ID}/account" \
+  req --request PUT "$CF_API_BASE/reg/${ID}/account" \
     --silent \
     --location \
-    --header 'User-Agent: okhttp/3.12.1' \
-    --header 'CF-Client-Version: a-6.10-2158' \
+    --header "User-Agent: $CF_USER_AGENT" \
+    --header "CF-Client-Version: $CF_CLIENT_VERSION" \
     --header 'Content-Type: application/json' \
     --header "Authorization: Bearer ${TOKEN}" \
     --data '{"license": "'$LICENSE'"}' |
@@ -643,11 +743,11 @@ change_license() {
 unbind_devide() {
   [[ -z "$ID" && -z "$TOKEN" ]] && fetch_account_information
 
-  req --request PATCH "https://api.cloudflareclient.com/v0a2158/reg/${ID}/account/reg/${ID}" \
+  req --request PATCH "$CF_API_BASE/reg/${ID}" \
     --silent \
     --location \
-    --header 'User-Agent: okhttp/3.12.1' \
-    --header 'CF-Client-Version: a-6.10-2158' \
+    --header "User-Agent: $CF_USER_AGENT" \
+    --header "CF-Client-Version: $CF_CLIENT_VERSION" \
     --header 'Content-Type: application/json' \
     --header "Authorization: Bearer ${TOKEN}" \
     --data '{"active":false}' |
@@ -659,12 +759,12 @@ cancle_account() {
   [ "$#" = 2 ] && ID="$1" && TOKEN="$2"
   [[ -z "$ID" && -z "$TOKEN" ]] && fetch_account_information
 
-  RESULT=$(req --request DELETE "https://api.cloudflareclient.com/v0a2158/reg/${ID}" \
+  RESULT=$(req --request DELETE "$CF_API_BASE/reg/${ID}" \
     --head \
     --silent \
     --location \
-    --header 'User-Agent: okhttp/3.12.1' \
-    --header 'CF-Client-Version: a-6.10-2158' \
+    --header "User-Agent: $CF_USER_AGENT" \
+    --header "CF-Client-Version: $CF_CLIENT_VERSION" \
     --header 'Content-Type: application/json' \
     --header "Authorization: Bearer ${TOKEN}" | awk '/HTTP/{print $(NF-1)}')
 
@@ -771,8 +871,10 @@ get_token() {
 # MASQUE default parameters
 CONFIG_FILE="config.json"
 DEVICE_NAME=""
+NAME_OPTION=false
 REGEN_KEY=false
 ACTION=""
+RUN=""
 
 while [[ $# -ge 1 ]]; do
   case "${1,,}" in
@@ -801,7 +903,7 @@ while [[ $# -ge 1 ]]; do
   -n | --name)
     shift
     DEVICE_NAME="$1"
-    RUN=change_device_name
+    NAME_OPTION=true
     shift
     ;;
   -l | --license)
@@ -870,6 +972,13 @@ while [[ $# -ge 1 ]]; do
 done
 
 # Parameter validation
+# A standalone --name keeps the original "change device name" behavior.
+# When combined with --register/--masque-register/--masque-enroll, the name is
+# applied during that operation instead.
+if [ "$NAME_OPTION" = true ] && [ -z "$RUN" ]; then
+  RUN=change_device_name
+fi
+
 if grep -q . <<<"$EMAIL" || grep -q . <<<"$ORGANIZATION"; then
   if grep -q . <<<"$REGISTER_PATH"; then
     RUN="register_account"
@@ -880,4 +989,8 @@ if grep -q . <<<"$EMAIL" || grep -q . <<<"$ORGANIZATION"; then
 fi
 
 # Execute based on parameters
+if [ -z "$RUN" ]; then
+  help
+  exit 1
+fi
 $RUN

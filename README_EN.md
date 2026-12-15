@@ -358,14 +358,14 @@ warp-go [option] [lisence]
 
 ### Shell-API Script Usage
 ```
-wget -N https://gitlab.com/fscarmen/warp/-/raw/main/api.sh && bash api.sh [option]
+bash <(wget -qO- https://gitlab.com/fscarmen/warp/-/raw/main/api.sh) [option]
 ```
   | [option] Variable  | Specific action description |
   | ------------- | ------------- |
   | -h/--help     | Help |
   | -f/--file     | File to save account registration information, supporting official api, client, wgcf and warp-go. Also used as MASQUE config file. If not filled, manually enter device id and api token |
   | -r/--register | Register account |
-  | -t/--token    | When registering with -r, use team token to register, quick access: https://web--public--warp-team-api--coia-mfs4.code.run |
+  | -t/--token    | When registering with -r, use team token to register, quick access: https://token.cloudflare.now.cc/ |
   | -d/--device   | Get account registration information, including plus traffic, etc. |
   | -a/--app      | Get app information |
   | -b/--bind     | Get bound device information, including sub-devices |
@@ -374,8 +374,8 @@ wget -N https://gitlab.com/fscarmen/warp/-/raw/main/api.sh && bash api.sh [optio
   | -u/--unbind   | Unbind device |
   | -c/--cancle   | Cancel account |
   | -i/--id       | Display cliend id and reserved |
-  | -m/--masque-register | Register a MASQUE account |
-  | -s/--masque-enroll  | Enroll an existing MASQUE account |
+  | -m/--masque-register | Register a MASQUE device, returns the full tunnel config in one request |
+  | -s/--masque-enroll  | Re-enroll an existing MASQUE device to refresh its key, name and tunnel config |
   | -p/--device-name     | Set device name when registering or enrolling |
   | -k/--regen-key       | Force regenerate key pair during enroll/update |
   | -o/--organization string | Team organization name, automatically obtain Team Token via email verification code (requires parameter) |
@@ -616,9 +616,7 @@ Quote from Luminous: Actual tests show that WARP+ has no difference from the fre
 
 ## How to Obtain and Use WARP Teams for Linux
 
-* https://warp-token.cloudflare.nyc.mn/ , through fscarmen's website
-
-* https://web--public--warp-team-api--coia-mfs4.code.run/, through Coia's website
+* https://token.cloudflare.now.cc/
 
 ## WARP Principle
 
@@ -687,7 +685,6 @@ Service providers (in no particular order):
 * WireProxy author: https://github.com/pufferffish/wireproxy
 * Public IP and location query: https://ifconfig.co/ , https://ip.gs/ , https://ip.sb/ , https://ip-api.com
 * PV statistics website: https://hits.seeyoufarm.com/
-* Coia's web version to extract Teams Token: https://web--public--warp-team-api--coia-mfs4.code.run
 
 CloudFlare WARP Global Site and Service Status:
 * Operational = Normal. Re-routed = Maintenance status: https://www.cloudflarestatus.com/

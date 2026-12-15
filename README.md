@@ -323,14 +323,14 @@ warp-go [option] [lisence]
 
 ### Shell-API 运行脚本
 ```
-wget -N https://gitlab.com/fscarmen/warp/-/raw/main/api.sh && bash api.sh [option]
+bash <(wget -qO- https://gitlab.com/fscarmen/warp/-/raw/main/api.sh) [option]
 ```
   | [option] 变量  | 具体动作说明 |
   | ------------- | ------------- |
   | -h/--help     | 帮助 |
   | -f/--file     | 保存账户注册信息的文件，支持官方api，client，wgcf 和 warp-go ，同时作为 MASQUE 配置文件，不填则手动输入 device id 和 api token |
   | -r/--register | 注册账户 |
-  | -t/--token    | -r 注册时，使用 team token 注册，快速获取: https://web--public--warp-team-api--coia-mfs4.code.run |
+  | -t/--token    | -r 注册时，使用 team token 注册，快速获取: https://token.cloudflare.now.cc/ |
   | -d/--device   | 获取账户注册信息，包括 plus 流量等 |
   | -a/--app      | 获取 app 信息 |
   | -b/--bind     | 获取绑定设备信息，包括子设备 |
@@ -339,10 +339,10 @@ wget -N https://gitlab.com/fscarmen/warp/-/raw/main/api.sh && bash api.sh [optio
   | -u/--unbind   | 解绑设备 |
   | -c/--cancle   | 注销账户 |
   | -i/--id       | 显示 cliend id 与 reserved |
-  | -m/--masque-register | 注册 MASQUE 账户 |
-  | -s/--masque-enroll  | 续期 MASQUE 账户 |
-  | -p/--device-name     | 注册或续期时设置设备名称 |
-  | -k/--regen-key       | 续期或更新时强制重新生成密钥对 |
+  | -m/--masque-register | 注册 MASQUE 设备，一次请求直接返回完整隧道配置 |
+  | -s/--masque-enroll  | 重新登记已有的 MASQUE 设备，刷新密钥、名称与隧道配置 |
+  | -p/--device-name     | 注册或重新登记时设置设备名称 |
+  | -k/--regen-key       | 重新登记时强制重新生成密钥对 |
   | -o/--organization string | Team 组织名，通过邮箱验证码自动获取 Team Token 并注册 (需输入参数) |
   | -e/--email string        | Team 邮箱 (需输入参数) |
 
@@ -585,9 +585,7 @@ wget -N https://gitlab.com/fscarmen/warp/-/raw/main/api.sh && bash api.sh [optio
 
 ## WARP Teams 获取并用于 Linux 的方法
 
-* https://warp-token.cloudflare.now.cc/ , 通过 fscarmen 的网站
-
-* https://web--public--warp-team-api--coia-mfs4.code.run/, 通过 Coia 的网站
+* https://token.cloudflare.now.cc/
 
 ## WARP原理
 
@@ -656,7 +654,6 @@ https://github.com/acacia233/Project-WARP-Unlock
 * WireProxy 作者: https://github.com/pufferffish/wireproxy
 * 获取公网 IP 及归属地查询: https://ifconfig.co/ , https://ip.gs/ , https://ip.sb/ , https://ip-api.com
 * 统计PV网: https://hits.seeyoufarm.com/
-* Coia 的网页版提取 Teams Token: https://web--public--warp-team-api--coia-mfs4.code.run
 
 CloudFlare WARP 全球站点和服务状态:
 * Operational = 正常。Re-routed = 检修状态: https://www.cloudflarestatus.com/
