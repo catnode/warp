@@ -10,6 +10,7 @@
 - [脚本特点](README.md#脚本特点)
 - [WARP好处](README.md#WARP好处)
 - [warp 运行脚本](README.md#warp-运行脚本)
+- [wireproxy 修复版](README.md#wireproxy-修复版)
 - [warp-go 运行脚本](README.md#warp-go-运行脚本)
 - [Cloudflare api](README.md#cloudflare-api)
 - [刷 Netflix 解锁 WARP IP 的方法](README.md#刷-Netflix-解锁-WARP-IP-的方法)
@@ -22,6 +23,8 @@
 * * *
 
 ## 更新信息
+2027.01.01 menu.sh 1. wireproxy 改用修复 SOCKS5 内存泄露的自编译版本，不再下载官方版; 2. `warp v` 改为从本仓库更新脚本
+
 2026.08.08 menu.sh v3.2.7 1. 优化 IPv6 路由规则，同网段地址均能正常访问; 2. 新增内置自动保活 —— 定时检测 WARP 接口状态，掉线后自动重新获取新的 WARP IP，避免网络中断\n 旧版升级一句命令: bash <(curl -sSL https://raw.githubusercontent.com/fscarmen/tools/main/keepalive-upgrade.sh)
 
 2026.07.06 menu.sh v3.2.6 通过缩小 CIDR 范围解决 WARP 接口的路由冲突
@@ -238,7 +241,7 @@
 
 首次运行
 ```
-wget -N https://gitlab.com/fscarmen/warp/-/raw/main/menu.sh && bash menu.sh [option] [lisence/url/token]
+wget -N https://raw.githubusercontent.com/catnode/warp/main/menu.sh && bash menu.sh [option] [lisence/url/token]
 ```
 再次运行
 ```
@@ -263,7 +266,7 @@ warp [option] [lisence]
   | v | 同步脚本至最新版本 |
   | i | 更换 WARP IP |
   | e | 安装 iptables + dnsmasq + ipset 分流流媒体方案 |
-  | w | 安装 WireProxy 解决方案 |
+  | w | 安装 WireProxy 解决方案（[修复版](#wireproxy-修复版)） |
   | y | WireProxy 开关 |
   | k | 切换 wireguard 内核 / wireguard-go-reserved |
   | g | 切换 warp 全局 / 非全局 或首次以 非全局 模式安装 |
@@ -272,13 +275,40 @@ warp [option] [lisence]
 
 举例：想为 IPv4 的甲骨文添加 Warp 双栈，首次运行
 ```
-wget -N https://gitlab.com/fscarmen/warp/-/raw/main/menu.sh && bash menu.sh d
+wget -N https://raw.githubusercontent.com/catnode/warp/main/menu.sh && bash menu.sh d
 ```
 刷日本 Netflix  运行
 ```
 warp i jp
 ```
 
+
+## wireproxy 修复版
+
+官方 wireproxy v1.1.3 在 SOCKS5 模式下会泄露连接，内存持续增长。本仓库的 `menu.sh` 只安装自编译的修复版，不再下载官方版；下载失败时会中止安装。支持 amd64、arm64 和 s390x。
+
+- TCP：客户端断开后，远端连续 60 秒没有数据即关闭连接
+- UDP：某个目标 120 秒没有回应即释放
+
+新安装：
+
+```bash
+wget -N https://raw.githubusercontent.com/catnode/warp/main/menu.sh && bash menu.sh w
+```
+
+已安装过 wireproxy 的（systemd 系统，root 运行；arm64、s390x 请替换文件名中的 `amd64`）：
+
+```bash
+cd /tmp
+wget -O wp.tar.gz https://raw.githubusercontent.com/catnode/warp/main/wireproxy/socks5fix2/wireproxy_linux_amd64.tar.gz && systemctl stop wireproxy && tar xzf wp.tar.gz -C /usr/bin/ && systemctl start wireproxy
+wireproxy -v
+```
+
+安装后 `wireproxy -v` 应显示 `v1.1.3-9-ge000749-socks5fix2`。
+
+注意：
+- 旧脚本的 `warp v` 会从 fscarmen/warp 更新，请先用上面的命令下载本仓库的 `menu.sh`。
+- 源码补丁、校验值和编译方法见 [wireproxy/socks5fix2](wireproxy/socks5fix2/README.md)。
 
 ## warp-go 运行脚本
 首次运行
