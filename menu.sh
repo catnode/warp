@@ -1936,16 +1936,10 @@ install() {
 
   # 注册 WARP 账户 (将生成 warp-account.conf 文件保存账户信息)
   {
-    # 如安装 WireProxy ，尽量下载官方的最新版本，如官方 WireProxy 下载不成功，将使用 cdn，以更好的支持双栈和大陆 VPS。并添加执行权限
+    # 如安装 WireProxy ，只使用修复了 SOCKS5 内存泄露的自编译版本，说明见 wireproxy/socks5fix2/README.md
     if [ "$IS_PUFFERFFISH" = 'is_pufferffish' ]; then
-      # 优先使用修复了 SOCKS5 内存泄露的自编译版本，说明见 wireproxy/socks5fix2/README.md
-      if ! wget --no-check-certificate -T10 -t2 $STACK -O wireproxy.tar.gz ${GH_PROXY}https://raw.githubusercontent.com/catnode/warp/main/wireproxy/socks5fix2/wireproxy_linux_"$ARCHITECTURE".tar.gz; then
-        warning " 修复版 wireproxy 下载失败，改用官方版本（SOCKS5 存在内存泄露） / Patched wireproxy download failed, using the official build (SOCKS5 memory leak) "
-        wireproxy_latest=$(wget --no-check-certificate -qO- -T1 -t1 $STACK "${GH_PROXY}https://api.github.com/repos/pufferffish/wireproxy/releases/latest" | awk -F [v\"] '/tag_name/{print $5; exit}')
-        wireproxy_latest=${wireproxy_latest:-'1.0.9'}
-        wget --no-check-certificate -T10 -t1 $STACK -O wireproxy.tar.gz ${GH_PROXY}https://github.com/pufferffish/wireproxy/releases/download/v"$wireproxy_latest"/wireproxy_linux_"$ARCHITECTURE".tar.gz ||
-        wget --no-check-certificate $STACK -O wireproxy.tar.gz https://gitlab.com/fscarmen/warp/-/raw/main/wireproxy/wireproxy_linux_"$ARCHITECTURE".tar.gz
-      fi
+      rm -f /usr/bin/wireproxy
+      wget --no-check-certificate -T10 -t3 $STACK -O wireproxy.tar.gz ${GH_PROXY}https://raw.githubusercontent.com/catnode/warp/main/wireproxy/socks5fix2/wireproxy_linux_"$ARCHITECTURE".tar.gz
       [ -x "$(type -p tar)" ] || ${PACKAGE_INSTALL[int]} tar 2>/dev/null || ( ${PACKAGE_UPDATE[int]}; ${PACKAGE_INSTALL[int]} tar 2>/dev/null )
       tar xzf wireproxy.tar.gz -C /usr/bin/; rm -f wireproxy.tar.gz
     fi
@@ -2131,6 +2125,12 @@ EOF
   fi
 
   wait
+
+  # wireproxy 下载失败则中止安装，并还原 IPv6 only 机器的 dns 文件
+  if [ "$IS_PUFFERFFISH" = 'is_pufferffish' ] && [ ! -s /usr/bin/wireproxy ]; then
+    [ -s /etc/resolv.conf.origin ] && mv -f /etc/resolv.conf.origin /etc/resolv.conf
+    error " wireproxy 下载失败，安装中止，请检查网络后重试 / Failed to download wireproxy, installation aborted. Please check the network and try again. "
+  fi
 
   # 一次性生成 warp.conf：按条件拼接后直接写入文件，替代模板+多次 sed 修改
   local PRIVATEKEY=$(awk -F'"' '/"private_key"/ {print $4; exit}' /etc/wireguard/warp-account.conf)

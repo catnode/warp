@@ -1,6 +1,6 @@
 # wireproxy v1.1.3-9-ge000749-socks5fix2
 
-自编译的 wireproxy，修复 SOCKS5 连接泄露导致的内存增长。`menu.sh` 优先安装此版本。
+自编译的 wireproxy，修复 SOCKS5 连接泄露导致的内存增长。`menu.sh` 只安装此版本，不再下载官方版。
 
 - 上游：https://github.com/windtf/wireproxy 提交 `e00074911d2e8b23bac6b74703fa1a2b522cff2b`
 - 改动：`socks5fix2.patch`
