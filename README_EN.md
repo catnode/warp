@@ -10,6 +10,7 @@ English | [中文](README.md)
 - [Script Features](README_EN.md#script-features)
 - [WARP Benefits](README_EN.md#warp-benefits)
 - [WARP Script Usage](README_EN.md#warp-script-usage)
+- [Patched wireproxy](README_EN.md#patched-wireproxy)
 - [WARP-GO Script Usage](README_EN.md#warp-go-script-usage)
 - [Cloudflare API](README_EN.md#cloudflare-api)
 - [How to brush Netflix Unlock WARP IP](README_EN.md#how-to-brush-netflix-unlock-warp-ip)
@@ -22,6 +23,8 @@ English | [中文](README.md)
 * * *
 
 ## Update Information
+2027.01.01 menu.sh 1. Install a self-built wireproxy that fixes the SOCKS5 memory leak instead of the official build; 2. `warp v` now updates the script from this repository
+
 2026.08.08 menu.sh v3.2.7 1. Optimize IPv6 routing rules — cover the whole /64 subnet; 2. Add built-in auto keepalive — periodically check the WARP interface and auto re-register a new IP when it drops, preventing network loss\n Upgrade existing install: bash <(curl -sSL https://raw.githubusercontent.com/fscarmen/tools/main/keepalive-upgrade.sh)
 
 2026.07.06 menu.sh v3.2.6 Resolve route conflict with WARP interface IP by narrowing CIDR range
@@ -275,7 +278,7 @@ English | [中文](README.md)
 
 First run
 ```
-wget -N https://gitlab.com/fscarmen/warp/-/raw/main/menu.sh && bash menu.sh [option] [lisence/url/token]
+wget -N https://raw.githubusercontent.com/catnode/warp/main/menu.sh && bash menu.sh [option] [lisence/url/token]
 ```
 Run again
 ```
@@ -300,7 +303,7 @@ warp [option] [lisence]
   | v | Sync script to the latest version |
   | i | Change WARP IP |
   | e | Install iptables + dnsmasq + ipset streaming media splitting solution |
-  | w | Install WireProxy solution |
+  | w | Install WireProxy solution ([patched version](#patched-wireproxy)) |
   | y | WireProxy switch |
   | k | Switch wireguard kernel / wireguard-go-reserved |
   | g | Switch warp global / non-global or install in non-global mode for the first time |
@@ -309,12 +312,39 @@ warp [option] [lisence]
 
 Example: To add Warp dual stack to Oracle IPv4 for the first time
 ```
-wget -N https://gitlab.com/fscarmen/warp/-/raw/main/menu.sh && bash menu.sh d
+wget -N https://raw.githubusercontent.com/catnode/warp/main/menu.sh && bash menu.sh d
 ```
 Brush Japanese Netflix
 ```
 warp i jp
 ```
+
+## Patched wireproxy
+
+The official wireproxy v1.1.3 leaks connections in SOCKS5 mode, so its memory keeps growing. `menu.sh` in this repository installs only a self-built patched version and no longer downloads the official one; if the download fails, the installation stops. amd64, arm64 and s390x are supported.
+
+- TCP: after the client disconnects, the connection is closed once the remote has sent nothing for 60 seconds
+- UDP: a destination is released after 120 seconds without a reply
+
+New installation:
+
+```bash
+wget -N https://raw.githubusercontent.com/catnode/warp/main/menu.sh && bash menu.sh w
+```
+
+If wireproxy is already installed (systemd, run as root; on arm64 or s390x, replace `amd64` in the file name):
+
+```bash
+cd /tmp
+wget -O wp.tar.gz https://raw.githubusercontent.com/catnode/warp/main/wireproxy/socks5fix2/wireproxy_linux_amd64.tar.gz && systemctl stop wireproxy && tar xzf wp.tar.gz -C /usr/bin/ && systemctl start wireproxy
+wireproxy -v
+```
+
+`wireproxy -v` should then print `v1.1.3-9-ge000749-socks5fix2`.
+
+Notes:
+- `warp v` in an older script updates from fscarmen/warp. Download `menu.sh` from this repository with the command above first.
+- For the source patch, checksums and build steps, see [wireproxy/socks5fix2](wireproxy/socks5fix2/README.md).
 
 ## WARP-GO Script Usage
 First run
