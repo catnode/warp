@@ -1,0 +1,4229 @@
+diff --git a/go.mod b/go.mod
+index 3dc3cf6..04fc055 100644
+--- a/go.mod
++++ b/go.mod
+@@ -22,3 +22,5 @@ require (
+ 	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c // indirect
+ 	kernel.org/pub/linux/libs/security/libcap/psx v1.2.77 // indirect
+ )
++
++replace github.com/things-go/go-socks5 => ./third_party/go-socks5
+diff --git a/go.sum b/go.sum
+index f2e099b..f0ff7fe 100644
+--- a/go.sum
++++ b/go.sum
+@@ -10,8 +10,6 @@ github.com/landlock-lsm/go-landlock v0.6.0 h1:KwHctSfiTmEw12jeCBK0lryabdlFR7YvH3
+ github.com/landlock-lsm/go-landlock v0.6.0/go.mod h1:mn5GSi81Jf7yMs5WSi+SUi4sUeNLUGVdbT4Id6wXNQw=
+ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
+ github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
+-github.com/things-go/go-socks5 v0.1.3 h1:W6lC9bUiuubcVVGU5BRRrwUP6k/7HEwrJm5O+mIUHDE=
+-github.com/things-go/go-socks5 v0.1.3/go.mod h1:LZ99kKdQKnpwKv9P1Ilowna9cafg3cmYB/Dr1iagwDg=
+ go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
+ go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
+ golang.org/x/crypto v0.52.0 h1:RMs7fP2rXdep0CftQlK8Uf+kibLm7qkCcradZWYz988=
+diff --git a/halfclose.go b/halfclose.go
+new file mode 100644
+index 0000000..b38d1da
+--- /dev/null
++++ b/halfclose.go
+@@ -0,0 +1,52 @@
++package wireproxy
++
++import (
++	"context"
++	"net"
++	"sync/atomic"
++	"time"
++)
++
++// halfCloseIdleTimeout bounds how long a SOCKS5 CONNECT session may stay idle
++// after the client has finished sending. Without it, a remote that never closes
++// its side pins the session's goroutines, sockets and buffers forever.
++const halfCloseIdleTimeout = 60 * time.Second
++
++// udpAssociateIdleTimeout closes a SOCKS5 UDP session to one destination after
++// it has sent nothing back for this long; the next datagram opens a new one.
++const udpAssociateIdleTimeout = 120 * time.Second
++
++// halfCloseConn arms an idle read deadline once the write side is closed.
++type halfCloseConn struct {
++	net.Conn
++	writeClosed atomic.Bool
++	idle        time.Duration
++}
++
++func (c *halfCloseConn) CloseWrite() error {
++	c.writeClosed.Store(true)
++	_ = c.SetReadDeadline(time.Now().Add(c.idle))
++	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
++		return cw.CloseWrite()
++	}
++	return nil
++}
++
++func (c *halfCloseConn) Read(b []byte) (int, error) {
++	n, err := c.Conn.Read(b)
++	if n > 0 && c.writeClosed.Load() {
++		_ = c.SetReadDeadline(time.Now().Add(c.idle))
++	}
++	return n, err
++}
++
++// limitHalfClose wraps TCP connections returned by dial in a halfCloseConn.
++func limitHalfClose(dial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
++	return func(ctx context.Context, network, addr string) (net.Conn, error) {
++		conn, err := dial(ctx, network, addr)
++		if err != nil || network != "tcp" {
++			return conn, err
++		}
++		return &halfCloseConn{Conn: conn, idle: halfCloseIdleTimeout}, nil
++	}
++}
+diff --git a/halfclose_test.go b/halfclose_test.go
+new file mode 100644
+index 0000000..f58b69b
+--- /dev/null
++++ b/halfclose_test.go
+@@ -0,0 +1,57 @@
++package wireproxy
++
++import (
++	"io"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestHalfCloseConn(t *testing.T) {
++	l, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = l.Close() }()
++	remote := make(chan net.Conn, 1)
++	go func() {
++		c, _ := l.Accept()
++		remote <- c
++	}()
++	raw, err := net.Dial("tcp", l.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := &halfCloseConn{Conn: raw, idle: 200 * time.Millisecond}
++	defer func() { _ = c.Close() }()
++	r := <-remote
++	defer func() { _ = r.Close() }()
++
++	if err := c.CloseWrite(); err != nil {
++		t.Fatal(err)
++	}
++	// A remote that keeps sending outlives the idle timeout, then is reaped.
++	go func() {
++		for i := 0; i < 8; i++ {
++			_, _ = r.Write([]byte("x"))
++			time.Sleep(50 * time.Millisecond)
++		}
++	}()
++	done := make(chan struct{})
++	var got []byte
++	go func() {
++		got, err = io.ReadAll(c)
++		close(done)
++	}()
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("half-closed connection was never reaped")
++	}
++	if len(got) != 8 {
++		t.Fatalf("got %d bytes, want 8", len(got))
++	}
++	if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
++		t.Fatalf("expected timeout, got %v", err)
++	}
++}
+diff --git a/routine.go b/routine.go
+index 731d017..562da75 100644
+--- a/routine.go
++++ b/routine.go
+@@ -188,10 +188,10 @@ func (d VirtualTun) routedSocks5Dial(router *DomainRouter) func(context.Context,
+ 			host = hostFromAddr(address)
+ 		}
+ 		if router.route(host) {
+-			return d.Tnet.DialContext(ctx, network, address)
++			return limitHalfClose(d.Tnet.DialContext)(ctx, network, address)
+ 		}
+ 		var dialer net.Dialer
+-		return dialer.DialContext(ctx, network, address)
++		return limitHalfClose(dialer.DialContext)(ctx, network, address)
+ 	}
+ }
+ 
+@@ -209,12 +209,13 @@ func (config *Socks5Config) SpawnRoutine(vt *VirtualTun) {
+ 	options := []socks5.Option{
+ 		socks5.WithAuthMethods(authMethods),
+ 		socks5.WithBufferPool(bufferpool.NewPool(256 * 1024)),
++		socks5.WithUDPIdleTimeout(udpAssociateIdleTimeout),
+ 	}
+ 
+ 	if len(config.TunnelDomains) == 0 && !config.LogDomains {
+ 		// Legacy path: everything through the tunnel, resolved via tunnel DNS.
+ 		options = append(options,
+-			socks5.WithDial(vt.Tnet.DialContext),
++			socks5.WithDial(limitHalfClose(vt.Tnet.DialContext)),
+ 			socks5.WithResolver(vt),
+ 		)
+ 	} else {
+diff --git a/third_party/go-socks5/.gitignore b/third_party/go-socks5/.gitignore
+new file mode 100644
+index 0000000..9022ed5
+--- /dev/null
++++ b/third_party/go-socks5/.gitignore
+@@ -0,0 +1,24 @@
++# Compiled Object files, Static and Dynamic libs (Shared Objects)
++*.o
++*.a
++*.so
++
++# Folders
++_obj
++_test
++.idea
++
++# Architecture specific extensions/prefixes
++*.[568vq]
++[568vq].out
++
++*.cgo1.go
++*.cgo2.c
++_cgo_defun.c
++_cgo_gotypes.go
++_cgo_export.*
++
++_testmain.go
++
++*.exe
++
+diff --git a/third_party/go-socks5/.goreleaser.yaml b/third_party/go-socks5/.goreleaser.yaml
+new file mode 100644
+index 0000000..78ba54e
+--- /dev/null
++++ b/third_party/go-socks5/.goreleaser.yaml
+@@ -0,0 +1,70 @@
++# This is an example .goreleaser.yml file with some sensible defaults.
++# Make sure to check the documentation at https://goreleaser.com
++
++# The lines below are called `modelines`. See `:help modeline`
++# Feel free to remove those if you don't want/need to use them.
++# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
++# vim: set ts=2 sw=2 tw=0 fo=cnqoj
++
++version: 1
++
++env:
++  - GO111MODULE=on
++
++snapshot:
++  name_template: "{{ incpatch .Version }}-next"
++
++# before:
++#   hooks:
++#     # You may remove this if you don't use go modules.
++#     - go mod tidy
++#     # you may remove this if you don't need go generate
++#     - go generate ./...
++
++builds:
++  - main: .
++    env:
++      - CGO_ENABLED=0
++    goos:
++      - linux
++      - windows
++      - darwin
++    goarch:
++      - amd64
++      - arm64
++      - "386"
++      - arm
++    goarm:
++      - "7"
++    mod_timestamp: "{{ .CommitTimestamp }}"
++    flags:
++      - -trimpath
++    ldflags:
++      - -s -w
++    # If true, skip the build. for library projects.
++    skip: true
++
++archives:
++  - name_template: >-
++      {{ .ProjectName }}_
++      {{- .Os }}_
++      {{- if eq .Arch "amd64" }}x86_64
++      {{- else if eq .Arch "386" }}i386
++      {{- else }}{{ .Arch }}{{ end }}
++      {{- if .Arm }}v{{ .Arm }}{{ end }}'
++    format_overrides:
++      - goos: windows
++        format: zip
++
++checksum:
++  name_template: "checksums.txt"
++
++changelog:
++  sort: asc
++  filters:
++    exclude:
++      - "^docs:"
++      - "^test:"
++# modelines, feel free to remove those if you don't want/use them:
++# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
++# vim: set ts=2 sw=2 tw=0 fo=cnqoj
+diff --git a/third_party/go-socks5/AGENTS.md b/third_party/go-socks5/AGENTS.md
+new file mode 100644
+index 0000000..7836deb
+--- /dev/null
++++ b/third_party/go-socks5/AGENTS.md
+@@ -0,0 +1,136 @@
++# AGENTS.md
++
++This file provides guidance to agents when working with code in this repository.
++
++## Overview
++
++This repository implements a SOCKS5 proxy server library in Go. It provides a flexible, extensible SOCKS5 server with support for TCP/UDP, IPv4/IPv6, authentication, custom rules, DNS resolution, buffer pooling, and goroutine pooling. The library is designed as a package (`github.com/things-go/go-socks5`) that can be embedded in other applications.
++
++## Architecture
++
++### Core Components
++
++- **Server** (`server.go`): Main entry point. Created via `NewServer` with functional options (`option.go`). Handles incoming connections, authentication, and request routing.
++- **Request Handling** (`handle.go`): Processes CONNECT, BIND, and ASSOCIATE commands. CONNECT proxies TCP traffic; ASSOCIATE handles UDP tunneling; BIND is not yet implemented (TODO).
++- **Authentication** (`auth.go`): Pluggable authenticators (`Authenticator` interface). Built-in `NoAuthAuthenticator` and `UserPassAuthenticator`. Credentials are validated via `CredentialStore` (`credentials.go`).
++- **Rules** (`ruleset.go`): `RuleSet` interface for allowing/denying commands. Default `PermitCommand` provides simple command-based filtering.
++- **Resolver** (`resolver.go`): `NameResolver` interface for custom DNS resolution. Default `DNSResolver` uses system DNS.
++- **Buffer Pool** (`bufferpool/pool.go`): `BufPool` interface for efficient buffer reuse. Default pool with 32KB buffers.
++- **Logger** (`logger.go`): `Logger` interface for error logging. Default logs to `io.Discard`.
++- **Statute Package** (`statute/`): Constants, structs, and parsers for SOCKS5 protocol messages (method request, user/password auth, datagrams, addresses).
++
++### Extensibility
++
++The server is configured via functional options (`With*` functions in `option.go`). Key extension points:
++- **Authenticator**: Add custom auth methods.
++- **CredentialStore**: Validate username/password (optional user address limit).
++- **RuleSet**: Custom logic to allow/deny requests.
++- **NameResolver**: Custom DNS resolution.
++- **AddressRewriter**: Transparently rewrite destination addresses.
++- **GPool**: Custom goroutine pool (default uses plain goroutines).
++- **Dial functions**: Custom dialers for outbound connections.
++- **Middleware**: Per-command middleware chains (Connect, Bind, Associate).
++- **User Handlers**: Override default handling for each command.
++
++### Flow
++
++1. Client connects → server negotiates authentication (selects from available methods).
++2. Client sends request (CONNECT/BIND/ASSOCIATE) with destination address.
++3. Server resolves FQDN (if any), applies address rewrite, checks rules.
++4. If allowed, executes command-specific handler (with optional middleware and user override).
++5. CONNECT: establishes TCP proxy between client and target.
++6. ASSOCIATE: sets up UDP relay, managing bidirectional datagrams between client and remote hosts.
++7. BIND: not implemented (returns command not supported).
++
++### Concurrency
++
++- Each connection is handled in its own goroutine (or via custom goroutine pool).
++- UDP association uses a single UDP listener per association, with a sync.Map tracking per‑target connections.
++- Buffer pooling reduces allocations for data copying.
++
++## Common Commands
++
++### Testing
++```bash
++# Run all tests with race detection and coverage
++go test -v -race -coverprofile=coverage -covermode=atomic ./...
++
++# Run tests for a specific package
++go test ./statute
++```
++
++### Linting
++```bash
++# Uses golangci-lint with specific checkers (see .github/workflows/lint.yml)
++golangci-lint run -E misspell,whitespace,unconvert,noctx,musttag,errchkjson,errname,exhaustive,exptostd ./...
++```
++
++### Building
++```bash
++# Build the package (no executable; library only)
++go build ./...
++
++# Build the example server
++cd _example && go build
++```
++
++### Example Server
++```bash
++# Run the example server (listens on :10800)
++cd _example && go run main.go
++```
++
++### Module Management
++```bash
++# Ensure dependencies are up-to-date
++go mod tidy
++
++# Verify dependencies
++go mod verify
++```
++
++## Development Notes
++
++- **Go version**: 1.18+ (module supports up to 1.27.x per CI matrix).
++- **Dependencies**: Minimal (`golang.org/x/net`, `github.com/stretchr/testify` for tests).
++- **Testing**: Use `-race` flag for data‑race detection. Coverage reports are uploaded to Codecov.
++- **Linting**: The CI runs a subset of golangci-lint checkers; you can run the same locally.
++- **Error Handling**: The library logs errors via the configured `Logger`; it returns errors for fatal conditions.
++- **Protocol Compliance**: Implements RFC 1928 (SOCKS5). BIND command is not yet supported (TODO).
++- **Example**: The example server (`_example/main.go`) listens on `:10800`; the README shows `:8000` for illustration.
++- **Buffer Pooling**: Default buffer size is 32KB. Custom pools must implement `bufferpool.BufPool`.
++- **Goroutine Pool**: Optional; if not provided, each connection spawns a new goroutine.
++
++## Repository Structure
++
++```
++.
++├── server.go          # Main server type and ListenAndServe
++├── handle.go          # Request handling (CONNECT, BIND, ASSOCIATE)
++├── auth.go            # Authenticator interface and implementations
++├── credentials.go     # CredentialStore interface
++├── resolver.go        # NameResolver interface
++├── ruleset.go         # RuleSet interface and PermitCommand
++├── option.go          # Functional options for configuration
++├── logger.go          # Logger interface
++├── bufferpool/        # Buffer pool implementation
++├── statute/           # Protocol constants, structs, parsers
++├── _example/          # Example server usage
++└── *.test.go          # Unit tests for each component
++```
++
++## Commit Conventions
++
++Commit messages follow a loose conventional commit style:
++- `fix:` for bug fixes (e.g., `fix: add defensive checks in handleAssociate to prevent panics`)
++- `chore:` for maintenance tasks (e.g., `chore(deps): bump actions/cache from 4 to 5`)
++- `feat:` for new features (rare, as library is stable)
++- Merge commits for pull requests are auto‑generated.
++
++PRs are automatically linted with `golangci-lint` (see `.github/workflows/pr_review_dog.yml`). Ensure your changes pass the same checks locally before submitting.
++
++## Useful References
++
++- [RFC 1928](https://www.ietf.org/rfc/rfc1928.txt) – SOCKS5 protocol specification.
++- Original [armon/go-socks5](https://github.com/armon/go-socks5) library (this project is a fork/rewrite).
++- GoDoc: https://godoc.org/github.com/things-go/go-socks5
+diff --git a/third_party/go-socks5/LICENSE b/third_party/go-socks5/LICENSE
+new file mode 100644
+index 0000000..a5df10e
+--- /dev/null
++++ b/third_party/go-socks5/LICENSE
+@@ -0,0 +1,20 @@
++The MIT License (MIT)
++
++Copyright (c) 2014 Armon Dadgar
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+diff --git a/third_party/go-socks5/README.md b/third_party/go-socks5/README.md
+new file mode 100644
+index 0000000..823a981
+--- /dev/null
++++ b/third_party/go-socks5/README.md
+@@ -0,0 +1,85 @@
++# go-socks5 
++
++[![GoDoc](https://godoc.org/github.com/things-go/go-socks5?status.svg)](https://godoc.org/github.com/things-go/go-socks5)
++[![Go.Dev reference](https://img.shields.io/badge/go.dev-reference-blue?logo=go&logoColor=white)](https://pkg.go.dev/github.com/things-go/go-socks5?tab=doc)
++![Action Status](https://github.com/things-go/go-socks5/workflows/Go/badge.svg)
++[![codecov](https://codecov.io/gh/things-go/go-socks5/branch/master/graph/badge.svg)](https://codecov.io/gh/things-go/go-socks5)
++[![Go Report Card](https://goreportcard.com/badge/github.com/things-go/go-socks5)](https://goreportcard.com/report/github.com/things-go/go-socks5)
++[![License](https://img.shields.io/github/license/things-go/go-socks5)](https://github.com/things-go/go-socks5/raw/master/LICENSE)
++[![Tag](https://img.shields.io/github/v/tag/things-go/go-socks5)](https://github.com/things-go/go-socks5/tags)
++
++Provides the `socks5` package that implements a [SOCKS5](http://en.wikipedia.org/wiki/SOCKS).
++SOCKS (Secure Sockets) is used to route traffic between a client and server through
++an intermediate proxy layer. This can be used to bypass firewalls or NATs.
++
++### Feature
++
++
++The package has the following features:
++- Support socks5 server
++- Support TCP/UDP and IPv4/IPv6
++- Unit tests
++- "No Auth" mode
++- User/Password authentication optional user addr limit
++- Support for the CONNECT command
++- Support for the ASSOCIATE command
++- Rules to do granular filtering of commands
++- Custom DNS resolution
++- Custom goroutine pool
++- buffer pool design and optional custom buffer pool
++- Custom logger
++
++### TODO
++
++The package still needs the following:
++- Support for the BIND command
++
++### Installation
++
++Use go get.
++```bash
++    go get github.com/things-go/go-socks5
++```
++
++Then import the socks5 server package into your own code.
++
++```bash
++    import "github.com/things-go/go-socks5"
++```
++
++### Example
++
++Below is a simple example of usage, more see [example](https://github.com/things-go/go-socks5/tree/master/_example)
++
++[embedmd]:# (_example/main.go go)
++```go
++package main
++
++import (
++	"log"
++	"os"
++
++	"github.com/things-go/go-socks5"
++)
++
++func main() {
++	// Create a SOCKS5 server
++	server := socks5.NewServer(
++		socks5.WithLogger(socks5.NewLogger(log.New(os.Stdout, "socks5: ", log.LstdFlags))),
++	)
++
++	// Create SOCKS5 proxy on localhost port 8000
++	if err := server.ListenAndServe("tcp", ":8000"); err != nil {
++		panic(err)
++	}
++}
++```
++
++### Reference
++- [rfc1928](https://www.ietf.org/rfc/rfc1928.txt) 
++- original armon's [go-sock5](https://github.com/armon/go-socks5) library
++
++## License
++
++This project is under MIT License. See the [LICENSE](LICENSE) file for the full license text.
++
+diff --git a/third_party/go-socks5/auth.go b/third_party/go-socks5/auth.go
+new file mode 100644
+index 0000000..7f83968
+--- /dev/null
++++ b/third_party/go-socks5/auth.go
+@@ -0,0 +1,78 @@
++package socks5
++
++import (
++	"io"
++
++	"github.com/things-go/go-socks5/statute"
++)
++
++// AuthContext A Request encapsulates authentication state provided
++// during negotiation
++type AuthContext struct {
++	// Provided auth method
++	Method uint8
++	// Payload provided during negotiation.
++	// Keys depend on the used auth method.
++	// For UserPass auth contains username/password
++	Payload map[string]string
++}
++
++// Authenticator provide auth
++type Authenticator interface {
++	Authenticate(reader io.Reader, writer io.Writer, userAddr string) (*AuthContext, error)
++	GetCode() uint8
++}
++
++// NoAuthAuthenticator is used to handle the "No Authentication" mode
++type NoAuthAuthenticator struct{}
++
++// GetCode implement interface Authenticator
++func (a NoAuthAuthenticator) GetCode() uint8 { return statute.MethodNoAuth }
++
++// Authenticate implement interface Authenticator
++func (a NoAuthAuthenticator) Authenticate(_ io.Reader, writer io.Writer, _ string) (*AuthContext, error) {
++	_, err := writer.Write([]byte{statute.VersionSocks5, statute.MethodNoAuth})
++	return &AuthContext{statute.MethodNoAuth, make(map[string]string)}, err
++}
++
++// UserPassAuthenticator is used to handle username/password based
++// authentication
++type UserPassAuthenticator struct {
++	Credentials CredentialStore
++}
++
++// GetCode implement interface Authenticator
++func (a UserPassAuthenticator) GetCode() uint8 { return statute.MethodUserPassAuth }
++
++// Authenticate implement interface Authenticator
++func (a UserPassAuthenticator) Authenticate(reader io.Reader, writer io.Writer, userAddr string) (*AuthContext, error) {
++	// reply the client to use user/pass auth
++	if _, err := writer.Write([]byte{statute.VersionSocks5, statute.MethodUserPassAuth}); err != nil {
++		return nil, err
++	}
++	// get user and user's password
++	nup, err := statute.ParseUserPassRequest(reader)
++	if err != nil {
++		return nil, err
++	}
++
++	// Verify the password
++	if !a.Credentials.Valid(string(nup.User), string(nup.Pass), userAddr) {
++		if _, err := writer.Write([]byte{statute.UserPassAuthVersion, statute.AuthFailure}); err != nil {
++			return nil, err
++		}
++		return nil, statute.ErrUserAuthFailed
++	}
++
++	if _, err := writer.Write([]byte{statute.UserPassAuthVersion, statute.AuthSuccess}); err != nil {
++		return nil, err
++	}
++	// Done
++	return &AuthContext{
++		statute.MethodUserPassAuth,
++		map[string]string{
++			"username": string(nup.User),
++			"password": string(nup.Pass),
++		},
++	}, nil
++}
+diff --git a/third_party/go-socks5/auth_test.go b/third_party/go-socks5/auth_test.go
+new file mode 100644
+index 0000000..a619085
+--- /dev/null
++++ b/third_party/go-socks5/auth_test.go
+@@ -0,0 +1,63 @@
++package socks5
++
++import (
++	"bytes"
++	"errors"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/things-go/go-socks5/statute"
++)
++
++func TestNoAuth(t *testing.T) {
++	req := bytes.NewBuffer(nil)
++	rsp := new(bytes.Buffer)
++	cator := NoAuthAuthenticator{}
++
++	ctx, err := cator.Authenticate(req, rsp, "")
++	require.NoError(t, err)
++	assert.Equal(t, statute.MethodNoAuth, ctx.Method)
++	assert.Equal(t, []byte{statute.VersionSocks5, statute.MethodNoAuth}, rsp.Bytes())
++}
++
++func TestPasswordAuth_Valid(t *testing.T) {
++	req := bytes.NewBuffer([]byte{1, 3, 'f', 'o', 'o', 3, 'b', 'a', 'r'})
++	rsp := new(bytes.Buffer)
++	cator := UserPassAuthenticator{
++		StaticCredentials{
++			"foo": "bar",
++		},
++	}
++
++	ctx, err := cator.Authenticate(req, rsp, "")
++	require.NoError(t, err)
++	assert.Equal(t, statute.MethodUserPassAuth, ctx.Method)
++
++	val, ok := ctx.Payload["username"]
++	require.True(t, ok)
++	require.Equal(t, "foo", val)
++
++	val, ok = ctx.Payload["password"]
++	require.True(t, ok)
++	require.Equal(t, "bar", val)
++
++	assert.Equal(t, []byte{statute.VersionSocks5, statute.MethodUserPassAuth, 1, statute.AuthSuccess}, rsp.Bytes())
++}
++
++func TestPasswordAuth_Invalid(t *testing.T) {
++	req := bytes.NewBuffer([]byte{1, 3, 'f', 'o', 'o', 3, 'b', 'a', 'z'})
++	rsp := new(bytes.Buffer)
++	cator := UserPassAuthenticator{
++		StaticCredentials{
++			"foo": "bar",
++		},
++	}
++
++	ctx, err := cator.Authenticate(req, rsp, "")
++	require.True(t, errors.Is(err, statute.ErrUserAuthFailed))
++	require.Nil(t, ctx)
++
++	assert.Equal(t, []byte{statute.VersionSocks5, statute.MethodUserPassAuth, 1, statute.AuthFailure}, rsp.Bytes())
++}
+diff --git a/third_party/go-socks5/bufferpool/pool.go b/third_party/go-socks5/bufferpool/pool.go
+new file mode 100644
+index 0000000..cea921a
+--- /dev/null
++++ b/third_party/go-socks5/bufferpool/pool.go
+@@ -0,0 +1,40 @@
++package bufferpool
++
++import (
++	"sync"
++)
++
++// BufPool is an interface for getting and returning temporary
++// byte slices for use by io.CopyBuffer.
++type BufPool interface {
++	Get() []byte
++	Put([]byte)
++}
++
++type pool struct {
++	size int
++	pool *sync.Pool
++}
++
++// NewPool new buffer pool for getting and returning temporary
++// byte slices for use by io.CopyBuffer.
++func NewPool(size int) BufPool {
++	return &pool{
++		size,
++		&sync.Pool{
++			New: func() interface{} { return make([]byte, 0, size) }},
++	}
++}
++
++// Get implement interface BufPool
++func (sf *pool) Get() []byte {
++	return sf.pool.Get().([]byte)
++}
++
++// Put implement interface BufPool
++func (sf *pool) Put(b []byte) {
++	if cap(b) != sf.size {
++		return // invalid buffer size that's put into leaky buffer
++	}
++	sf.pool.Put(b[:0]) //nolint: staticcheck
++}
+diff --git a/third_party/go-socks5/bufferpool/pool_test.go b/third_party/go-socks5/bufferpool/pool_test.go
+new file mode 100644
+index 0000000..8ff6590
+--- /dev/null
++++ b/third_party/go-socks5/bufferpool/pool_test.go
+@@ -0,0 +1,38 @@
++package bufferpool
++
++import (
++	"sync"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestPool(t *testing.T) {
++	p := NewPool(2048)
++	b := p.Get()
++	bs := b[0:cap(b)]
++	require.Equal(t, cap(b), len(bs))
++
++	p.Put(b)
++	p.Get()
++	p.Put(b)
++	p.Put(make([]byte, 2048))
++}
++
++func BenchmarkSyncPool(b *testing.B) {
++	p := NewPool(32 * 1024)
++	wg := new(sync.WaitGroup)
++
++	b.ResetTimer()
++	b.StartTimer()
++	for n := 0; n < b.N; n++ {
++		wg.Add(1)
++		go func() {
++			s := p.Get()
++			p.Put(s)
++			wg.Done()
++		}()
++	}
++	wg.Wait()
++	b.StopTimer()
++}
+diff --git a/third_party/go-socks5/credentials.go b/third_party/go-socks5/credentials.go
+new file mode 100644
+index 0000000..9e4cb76
+--- /dev/null
++++ b/third_party/go-socks5/credentials.go
+@@ -0,0 +1,16 @@
++package socks5
++
++// CredentialStore is used to support user/pass authentication optional network addr
++// if you want to limit user network addr,you can refuse it.
++type CredentialStore interface {
++	Valid(user, password, userAddr string) bool
++}
++
++// StaticCredentials enables using a map directly as a credential store
++type StaticCredentials map[string]string
++
++// Valid implement interface CredentialStore
++func (s StaticCredentials) Valid(user, password, _ string) bool {
++	pass, ok := s[user]
++	return ok && password == pass
++}
+diff --git a/third_party/go-socks5/credentials_test.go b/third_party/go-socks5/credentials_test.go
+new file mode 100644
+index 0000000..1a44131
+--- /dev/null
++++ b/third_party/go-socks5/credentials_test.go
+@@ -0,0 +1,18 @@
++package socks5
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func TestStaticCredentials(t *testing.T) {
++	creds := StaticCredentials{
++		"foo": "bar",
++		"baz": "",
++	}
++
++	assert.True(t, creds.Valid("foo", "bar", ""))
++	assert.True(t, creds.Valid("baz", "", ""))
++	assert.False(t, creds.Valid("foo", "", ""))
++}
+diff --git a/third_party/go-socks5/go.mod b/third_party/go-socks5/go.mod
+new file mode 100644
+index 0000000..58b1e0f
+--- /dev/null
++++ b/third_party/go-socks5/go.mod
+@@ -0,0 +1,10 @@
++module github.com/things-go/go-socks5
++
++go 1.18
++
++require (
++	github.com/stretchr/testify v1.12.1
++	golang.org/x/net v0.35.0
++)
++
++require go.yaml.in/yaml/v3 v3.0.5 // indirect
+diff --git a/third_party/go-socks5/go.sum b/third_party/go-socks5/go.sum
+new file mode 100644
+index 0000000..2f12c7d
+--- /dev/null
++++ b/third_party/go-socks5/go.sum
+@@ -0,0 +1,6 @@
++github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
++github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
++go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
++go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
++golang.org/x/net v0.35.0 h1:T5GQRQb2y08kTAByq9L4/bz8cipCdA8FbRTXewonqY8=
++golang.org/x/net v0.35.0/go.mod h1:EglIi67kWsHKlRzzVMUD93VMSWGFOMSZgxFjparz1Qk=
+diff --git a/third_party/go-socks5/handle.go b/third_party/go-socks5/handle.go
+new file mode 100644
+index 0000000..11505aa
+--- /dev/null
++++ b/third_party/go-socks5/handle.go
+@@ -0,0 +1,426 @@
++package socks5
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/things-go/go-socks5/statute"
++)
++
++// AddressRewriter is used to rewrite a destination transparently
++type AddressRewriter interface {
++	Rewrite(ctx context.Context, request *Request) (context.Context, *statute.AddrSpec)
++}
++
++// A Request represents request received by a server
++type Request struct {
++	statute.Request
++	// AuthContext provided during negotiation
++	AuthContext *AuthContext
++	// LocalAddr of the network server listen
++	LocalAddr net.Addr
++	// RemoteAddr of the network that sent the request
++	RemoteAddr net.Addr
++	// DestAddr of the actual destination (might be affected by rewrite)
++	DestAddr *statute.AddrSpec
++	// Reader connect of request
++	Reader io.Reader
++	// RawDestAddr of the desired destination
++	RawDestAddr *statute.AddrSpec
++}
++
++// ParseRequest creates a new Request from the tcp connection
++func ParseRequest(bufConn io.Reader) (*Request, error) {
++	hd, err := statute.ParseRequest(bufConn)
++	if err != nil {
++		return nil, err
++	}
++	return &Request{
++		Request:     hd,
++		RawDestAddr: &hd.DstAddr,
++		Reader:      bufConn,
++	}, nil
++}
++
++// handleRequest is used for request processing after authentication
++func (sf *Server) handleRequest(write io.Writer, req *Request) error {
++	var err error
++
++	ctx := context.Background()
++	// Resolve the address if we have a FQDN
++	dest := req.RawDestAddr
++	if dest.FQDN != "" {
++		ctx, dest.IP, err = sf.resolver.Resolve(ctx, dest.FQDN)
++		if err != nil {
++			if err := SendReply(write, statute.RepHostUnreachable, nil); err != nil {
++				return fmt.Errorf("failed to send reply, %v", err)
++			}
++			return fmt.Errorf("failed to resolve destination[%v], %v", dest.FQDN, err)
++		}
++	}
++
++	// Apply any address rewrites
++	req.DestAddr = req.RawDestAddr
++	if sf.rewriter != nil {
++		ctx, req.DestAddr = sf.rewriter.Rewrite(ctx, req)
++	}
++
++	// Check if this is allowed
++	var ok bool
++	ctx, ok = sf.rules.Allow(ctx, req)
++	if !ok {
++		if err := SendReply(write, statute.RepRuleFailure, nil); err != nil {
++			return fmt.Errorf("failed to send reply, %v", err)
++		}
++		return fmt.Errorf("bind to %v blocked by rules", req.RawDestAddr)
++	}
++
++	var last Handler
++	// Switch on the command
++	switch req.Command {
++	case statute.CommandConnect:
++		last = sf.handleConnect
++		if sf.userConnectHandle != nil {
++			last = sf.userConnectHandle
++		}
++		if len(sf.userConnectMiddlewares) != 0 {
++			return sf.userConnectMiddlewares.Execute(ctx, write, req, last)
++		}
++	case statute.CommandBind:
++		last = sf.handleBind
++		if sf.userBindHandle != nil {
++			last = sf.userBindHandle
++		}
++		if len(sf.userBindMiddlewares) != 0 {
++			return sf.userBindMiddlewares.Execute(ctx, write, req, last)
++		}
++	case statute.CommandAssociate:
++		last = sf.handleAssociate
++		if sf.userAssociateHandle != nil {
++			last = sf.userAssociateHandle
++		}
++		if len(sf.userAssociateMiddlewares) != 0 {
++			return sf.userAssociateMiddlewares.Execute(ctx, write, req, last)
++		}
++	default:
++		if err := SendReply(write, statute.RepCommandNotSupported, nil); err != nil {
++			return fmt.Errorf("failed to send reply, %v", err)
++		}
++		return fmt.Errorf("unsupported command[%v]", req.Command)
++	}
++	return last(ctx, write, req)
++}
++
++// handleConnect is used to handle a connect command
++func (sf *Server) handleConnect(ctx context.Context, writer io.Writer, request *Request) error {
++	// Attempt to connect
++	var target net.Conn
++	var err error
++
++	if sf.dialWithRequest != nil {
++		target, err = sf.dialWithRequest(ctx, "tcp", request.DestAddr.String(), request)
++	} else {
++		dial := sf.dial
++		if dial == nil {
++			dial = func(ctx context.Context, net_, addr string) (net.Conn, error) {
++				return net.Dial(net_, addr) // nolint: noctx
++			}
++		}
++		target, err = dial(ctx, "tcp", request.DestAddr.String())
++	}
++	if err != nil {
++		msg := err.Error()
++		resp := statute.RepHostUnreachable
++		if strings.Contains(msg, "refused") {
++			resp = statute.RepConnectionRefused
++		} else if strings.Contains(msg, "network is unreachable") {
++			resp = statute.RepNetworkUnreachable
++		}
++		if err := SendReply(writer, resp, nil); err != nil {
++			return fmt.Errorf("failed to send reply, %v", err)
++		}
++		return fmt.Errorf("connect to %v failed, %v", request.RawDestAddr, err)
++	}
++	defer target.Close() // nolint: errcheck
++
++	// Send success
++	if err := SendReply(writer, statute.RepSuccess, target.LocalAddr()); err != nil {
++		return fmt.Errorf("failed to send reply, %v", err)
++	}
++
++	// Start proxying
++	errCh := make(chan error, 2)
++	sf.goFunc(func() { errCh <- sf.Proxy(target, request.Reader) })
++	sf.goFunc(func() { errCh <- sf.Proxy(writer, target) })
++	// Wait
++	for i := 0; i < 2; i++ {
++		e := <-errCh
++		if e != nil {
++			// return from this function closes target (and conn).
++			return e
++		}
++		if i == 0 && sf.connectHalfCloseTimeout > 0 {
++			// One direction is done; bound the wait for the other.
++			deadline := time.Now().Add(sf.connectHalfCloseTimeout)
++			target.SetDeadline(deadline) // nolint: errcheck
++			if conn, ok := writer.(interface{ SetDeadline(time.Time) error }); ok {
++				conn.SetDeadline(deadline) // nolint: errcheck
++			}
++		}
++	}
++	return nil
++}
++
++// handleBind is used to handle a connect command
++func (sf *Server) handleBind(_ context.Context, writer io.Writer, _ *Request) error {
++	// TODO: Support bind
++	if err := SendReply(writer, statute.RepCommandNotSupported, nil); err != nil {
++		return fmt.Errorf("failed to send reply: %v", err)
++	}
++	return nil
++}
++
++// handleAssociate is used to handle a connect command
++func (sf *Server) handleAssociate(ctx context.Context, writer io.Writer, request *Request) error {
++	// Attempt to connect
++	dial := sf.dial
++	if dial == nil {
++		dial = func(_ context.Context, net_, addr string) (net.Conn, error) {
++			return net.Dial(net_, addr) // nolint: noctx
++		}
++	}
++
++	var udpAddr *net.UDPAddr
++	if sf.useBindIpBaseResolveAsUdpAddr {
++		if sf.bindIP != nil {
++			var err error
++			udpAddr, err = net.ResolveUDPAddr("udp", sf.bindIP.String()+":0")
++			if err != nil {
++				if err := SendReply(writer, statute.RepServerFailure, nil); err != nil {
++					return fmt.Errorf("failed to send reply, %v", err)
++				}
++				return fmt.Errorf("failed to resolve udp addr, %v", err)
++			}
++		}
++	} else {
++		tcpAddr, ok := request.LocalAddr.(*net.TCPAddr)
++		if !ok {
++			if err := SendReply(writer, statute.RepServerFailure, nil); err != nil {
++				return fmt.Errorf("failed to send reply, %v", err)
++			}
++			return fmt.Errorf("local address is not TCP: %T", request.LocalAddr)
++		}
++		udpAddr = &net.UDPAddr{IP: tcpAddr.IP, Port: 0}
++	}
++	bindLn, err := net.ListenUDP("udp", udpAddr)
++	if err != nil {
++		if err := SendReply(writer, statute.RepServerFailure, nil); err != nil {
++			return fmt.Errorf("failed to send reply, %v", err)
++		}
++		return fmt.Errorf("listen udp failed, %v", err)
++	}
++
++	sf.logger.Errorf("client want to used addr %v, listen addr: %s", request.DestAddr, bindLn.LocalAddr())
++	// send BND.ADDR and BND.PORT, client used
++	if err = SendReply(writer, statute.RepSuccess, bindLn.LocalAddr()); err != nil {
++		return fmt.Errorf("failed to send reply, %v", err)
++	}
++
++	sf.goFunc(func() {
++		// read from client and write to remote server
++		conns := sync.Map{}
++		var deleteMu sync.Mutex
++		// deleteConn keeps a finished session from removing a newer session to
++		// the same destination.
++		deleteConn := func(key string, conn net.Conn) {
++			deleteMu.Lock()
++			defer deleteMu.Unlock()
++			if v, ok := conns.Load(key); ok && v == conn {
++				conns.Delete(key)
++			}
++		}
++		bufPool := sf.bufferPool.Get()
++		defer func() {
++			sf.bufferPool.Put(bufPool)
++			bindLn.Close() // nolint: errcheck
++			conns.Range(func(key, value any) bool {
++				if connTarget, ok := value.(net.Conn); !ok {
++					sf.logger.Errorf("conns has illegal item %v:%v", key, value)
++				} else {
++					connTarget.Close() // nolint: errcheck
++				}
++				return true
++			})
++		}()
++		for {
++			n, srcAddr, err := bindLn.ReadFromUDP(bufPool[:cap(bufPool)])
++			if err != nil {
++				if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
++					return
++				}
++				continue
++			}
++			pk, err := statute.ParseDatagram(bufPool[:n])
++			if err != nil {
++				continue
++			}
++
++			// check src addr whether equal requst.DestAddr
++			srcEqual := ((request.DestAddr.IP.IsUnspecified()) || request.DestAddr.IP.Equal(srcAddr.IP)) && (request.DestAddr.Port == 0 || request.DestAddr.Port == srcAddr.Port) //nolint:lll
++			if !srcEqual {
++				continue
++			}
++
++			connKey := srcAddr.String() + "--" + pk.DstAddr.String()
++
++			if target, ok := conns.Load(connKey); !ok {
++				// if the 'connection' doesn't exist, create one and store it
++				targetNew, err := dial(ctx, "udp", pk.DstAddr.String())
++				if err != nil {
++					sf.logger.Errorf("connect to %v failed, %v", pk.DstAddr, err)
++					// TODO:continue or return Error?
++					continue
++				}
++				conns.Store(connKey, targetNew)
++				// read from remote server and write to original client
++				sf.goFunc(func() {
++					bufPool := sf.bufferPool.Get()
++					defer func() {
++						deleteConn(connKey, targetNew)
++						targetNew.Close() // nolint: errcheck
++						sf.bufferPool.Put(bufPool)
++					}()
++
++					for {
++						buf := bufPool[:cap(bufPool)]
++						if sf.udpIdleTimeout > 0 {
++							targetNew.SetReadDeadline(time.Now().Add(sf.udpIdleTimeout)) // nolint: errcheck
++						}
++						n, err := targetNew.Read(buf)
++						if err != nil {
++							var netErr net.Error
++							if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
++								(errors.As(err, &netErr) && netErr.Timeout()) {
++								return
++							}
++							sf.logger.Errorf("read data from remote %s failed, %v", addrString(targetNew.RemoteAddr()), err)
++							return
++						}
++						tmpBufPool := sf.bufferPool.Get()
++						proBuf := tmpBufPool
++						proBuf = append(proBuf, pk.Header()...)
++						proBuf = append(proBuf, buf[:n]...)
++						if _, err := bindLn.WriteTo(proBuf, srcAddr); err != nil {
++							sf.bufferPool.Put(tmpBufPool)
++							sf.logger.Errorf("write data to client %s failed, %v", srcAddr, err)
++							return
++						}
++						sf.bufferPool.Put(tmpBufPool)
++					}
++				})
++				if _, err := targetNew.Write(pk.Data); err != nil {
++					// One failed destination must not end the association.
++					sf.logger.Errorf("write data to remote server %s failed, %v", addrString(targetNew.RemoteAddr()), err)
++					deleteConn(connKey, targetNew)
++					targetNew.Close() // nolint: errcheck
++					continue
++				}
++			} else {
++				conn, ok := target.(net.Conn)
++				if !ok {
++					sf.logger.Errorf("invalid connection type in pool: %T", target)
++					return
++				}
++				if _, err := conn.Write(pk.Data); err != nil {
++					// One failed destination (for example one closed by the idle
++					// timeout) must not end the association; the next datagram
++					// to it opens a new session.
++					sf.logger.Errorf("write data to remote server %s failed, %v", addrString(conn.RemoteAddr()), err)
++					deleteConn(connKey, conn)
++					conn.Close() // nolint: errcheck
++					continue
++				}
++			}
++		}
++	})
++
++	buf := sf.bufferPool.Get()
++	defer sf.bufferPool.Put(buf)
++
++	for {
++		_, err := request.Reader.Read(buf[:cap(buf)])
++		// sf.logger.Errorf("read data from client %s, %d bytesm, err is %+v", request.RemoteAddr.String(), num, err)
++		if err != nil {
++			bindLn.Close() // nolint: errcheck
++			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
++				return nil
++			}
++			return err
++		}
++	}
++}
++
++// SendReply is used to send a reply message
++// rep: reply status see statute's statute file
++func SendReply(w io.Writer, rep uint8, bindAddr net.Addr) error {
++	rsp := statute.Reply{
++		Version:  statute.VersionSocks5,
++		Response: rep,
++		BndAddr: statute.AddrSpec{
++			AddrType: statute.ATYPIPv4,
++			IP:       net.IPv4zero,
++			Port:     0,
++		},
++	}
++
++	if rsp.Response == statute.RepSuccess {
++		if tcpAddr, ok := bindAddr.(*net.TCPAddr); ok && tcpAddr != nil {
++			rsp.BndAddr.IP = tcpAddr.IP
++			rsp.BndAddr.Port = tcpAddr.Port
++		} else if udpAddr, ok := bindAddr.(*net.UDPAddr); ok && udpAddr != nil {
++			rsp.BndAddr.IP = udpAddr.IP
++			rsp.BndAddr.Port = udpAddr.Port
++		} else {
++			rsp.Response = statute.RepAddrTypeNotSupported
++		}
++
++		if rsp.BndAddr.IP.To4() != nil {
++			rsp.BndAddr.AddrType = statute.ATYPIPv4
++		} else if rsp.BndAddr.IP.To16() != nil {
++			rsp.BndAddr.AddrType = statute.ATYPIPv6
++		}
++	}
++	// Send the message
++	_, err := w.Write(rsp.Bytes())
++	return err
++}
++
++type closeWriter interface {
++	CloseWrite() error
++}
++
++// addrString returns the string representation of a net.Addr, or "<nil>" if the address is nil.
++func addrString(addr net.Addr) string {
++	if addr == nil {
++		return "<nil>"
++	}
++	return addr.String()
++}
++
++// Proxy is used to suffle data from src to destination, and sends errors
++// down a dedicated channel
++func (sf *Server) Proxy(dst io.Writer, src io.Reader) error {
++	buf := sf.bufferPool.Get()
++	defer sf.bufferPool.Put(buf)
++	_, err := io.CopyBuffer(dst, src, buf[:cap(buf)])
++	if tcpConn, ok := dst.(closeWriter); ok {
++		tcpConn.CloseWrite() //nolint: errcheck
++	}
++	return err
++}
+diff --git a/third_party/go-socks5/handle_test.go b/third_party/go-socks5/handle_test.go
+new file mode 100644
+index 0000000..56afa9b
+--- /dev/null
++++ b/third_party/go-socks5/handle_test.go
+@@ -0,0 +1,137 @@
++package socks5
++
++import (
++	"bytes"
++	"io"
++	"log"
++	"net"
++	"os"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/things-go/go-socks5/bufferpool"
++	"github.com/things-go/go-socks5/statute"
++)
++
++type MockConn struct {
++	buf bytes.Buffer
++}
++
++func (m *MockConn) Write(b []byte) (int, error) {
++	return m.buf.Write(b)
++}
++
++func (m *MockConn) RemoteAddr() net.Addr {
++	return &net.TCPAddr{IP: []byte{127, 0, 0, 1}, Port: 65432}
++}
++
++func TestRequest_Connect(t *testing.T) {
++	// Create a local listener
++	l, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
++	require.NoError(t, err)
++
++	go func() {
++		conn, err := l.Accept()
++		require.NoError(t, err)
++		defer conn.Close() // nolint: errcheck
++
++		buf := make([]byte, 4)
++		_, err = io.ReadAtLeast(conn, buf, 4)
++		require.NoError(t, err)
++		require.Equal(t, []byte("ping"), buf)
++
++		conn.Write([]byte("pong")) //nolint: errcheck
++	}()
++	lAddr := l.Addr().(*net.TCPAddr)
++
++	// Make proxy server
++	proxySrv := &Server{
++		rules:      NewPermitAll(),
++		resolver:   DNSResolver{},
++		logger:     NewLogger(log.New(os.Stdout, "socks5: ", log.LstdFlags)),
++		bufferPool: bufferpool.NewPool(32 * 1024),
++	}
++
++	// Create the connect request
++	buf := bytes.NewBuffer([]byte{
++		statute.VersionSocks5, statute.CommandConnect, 0,
++		statute.ATYPIPv4, 127, 0, 0, 1, byte(lAddr.Port >> 8), byte(lAddr.Port),
++	})
++	// Send a ping
++	buf.WriteString("ping")
++
++	// Handle the request
++	rsp := new(MockConn)
++	req, err := ParseRequest(buf)
++	require.NoError(t, err)
++
++	err = proxySrv.handleRequest(rsp, req)
++	require.NoError(t, err)
++
++	// Verify response
++	out := rsp.buf.Bytes()
++	expected := []byte{
++		statute.VersionSocks5, statute.RepSuccess, 0,
++		statute.ATYPIPv4, 127, 0, 0, 1, 0, 0,
++		'p', 'o', 'n', 'g',
++	}
++
++	// Ignore the port for both
++	out[8] = 0
++	out[9] = 0
++	require.Equal(t, expected, out)
++}
++
++func TestRequest_Connect_RuleFail(t *testing.T) {
++	// Create a local listener
++	l, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
++	require.NoError(t, err)
++
++	go func() {
++		conn, err := l.Accept()
++		require.NoError(t, err)
++		defer conn.Close() // nolint: errcheck
++
++		buf := make([]byte, 4)
++		_, err = io.ReadAtLeast(conn, buf, 4)
++		require.NoError(t, err)
++		require.Equal(t, []byte("ping"), buf)
++
++		conn.Write([]byte("pong")) //nolint: errcheck
++	}()
++	lAddr := l.Addr().(*net.TCPAddr)
++
++	// Make server
++	s := &Server{
++		rules:      NewPermitNone(),
++		resolver:   DNSResolver{},
++		logger:     NewLogger(log.New(os.Stdout, "socks5: ", log.LstdFlags)),
++		bufferPool: bufferpool.NewPool(32 * 1024),
++	}
++
++	// Create the connect request
++	buf := bytes.NewBuffer([]byte{
++		statute.VersionSocks5, statute.CommandConnect, 0,
++		statute.ATYPIPv4, 127, 0, 0, 1, byte(lAddr.Port >> 8), byte(lAddr.Port),
++	})
++
++	// Send a ping
++	buf.WriteString("ping")
++
++	// Handle the request
++	rsp := new(MockConn)
++	req, err := ParseRequest(buf)
++	require.NoError(t, err)
++
++	err = s.handleRequest(rsp, req)
++	require.Contains(t, err.Error(), "blocked by rules")
++
++	// Verify response
++	out := rsp.buf.Bytes()
++	expected := []byte{
++		statute.VersionSocks5, statute.RepRuleFailure, 0,
++		statute.ATYPIPv4, 0, 0, 0, 0, 0, 0,
++	}
++	require.Equal(t, expected, out)
++}
+diff --git a/third_party/go-socks5/logger.go b/third_party/go-socks5/logger.go
+new file mode 100644
+index 0000000..79c635d
+--- /dev/null
++++ b/third_party/go-socks5/logger.go
+@@ -0,0 +1,25 @@
++package socks5
++
++import (
++	"log"
++)
++
++// Logger is used to provide debug logger
++type Logger interface {
++	Errorf(format string, arg ...interface{})
++}
++
++// Std std logger
++type Std struct {
++	*log.Logger
++}
++
++// NewLogger new std logger with log.logger
++func NewLogger(l *log.Logger) *Std {
++	return &Std{l}
++}
++
++// Errorf implement interface Logger
++func (sf Std) Errorf(format string, args ...interface{}) {
++	sf.Printf("[E]: "+format, args...)
++}
+diff --git a/third_party/go-socks5/option.go b/third_party/go-socks5/option.go
+new file mode 100644
+index 0000000..141e1e9
+--- /dev/null
++++ b/third_party/go-socks5/option.go
+@@ -0,0 +1,198 @@
++package socks5
++
++import (
++	"context"
++	"io"
++	"net"
++	"time"
++
++	"github.com/things-go/go-socks5/bufferpool"
++)
++
++// Option user's option
++type Option func(s *Server)
++
++// WithConnectHalfCloseTimeout bounds how long a CONNECT session waits for the
++// other direction after one direction has finished. Without it, a peer that
++// never closes its side keeps the session, its goroutines and its buffers
++// forever. Zero, the default, waits without a limit.
++func WithConnectHalfCloseTimeout(timeout time.Duration) Option {
++	return func(s *Server) {
++		s.connectHalfCloseTimeout = timeout
++	}
++}
++
++// WithUDPIdleTimeout closes the ASSOCIATE session to one destination after it
++// has sent nothing back for this long. The next datagram to that destination
++// opens a new session. Zero, the default, keeps every session until the
++// association ends.
++func WithUDPIdleTimeout(timeout time.Duration) Option {
++	return func(s *Server) {
++		s.udpIdleTimeout = timeout
++	}
++}
++
++// WithBufferPool can be provided to implement custom buffer pool
++// By default, buffer pool use size is 32k
++func WithBufferPool(bufferPool bufferpool.BufPool) Option {
++	return func(s *Server) {
++		s.bufferPool = bufferPool
++	}
++}
++
++// WithAuthMethods can be provided to implement custom authentication
++// By default, "auth-less" mode is enabled.
++// For password-based auth use UserPassAuthenticator.
++func WithAuthMethods(authMethods []Authenticator) Option {
++	return func(s *Server) {
++		s.authMethods = append(s.authMethods, authMethods...)
++	}
++}
++
++// WithCredential If provided, username/password authentication is enabled,
++// by appending a UserPassAuthenticator to AuthMethods. If not provided,
++// and AUthMethods is nil, then "auth-less" mode is enabled.
++func WithCredential(cs CredentialStore) Option {
++	return func(s *Server) {
++		s.credentials = cs
++	}
++}
++
++// WithResolver can be provided to do custom name resolution.
++// Defaults to DNSResolver if not provided.
++func WithResolver(res NameResolver) Option {
++	return func(s *Server) {
++		s.resolver = res
++	}
++}
++
++// WithRule is provided to enable custom logic around permitting
++// various commands. If not provided, NewPermitAll is used.
++func WithRule(rule RuleSet) Option {
++	return func(s *Server) {
++		s.rules = rule
++	}
++}
++
++// WithRewriter can be used to transparently rewrite addresses.
++// This is invoked before the RuleSet is invoked.
++// Defaults to NoRewrite.
++func WithRewriter(rew AddressRewriter) Option {
++	return func(s *Server) {
++		s.rewriter = rew
++	}
++}
++
++// WithBindIP is used for bind or udp associate
++func WithBindIP(ip net.IP) Option {
++	return func(s *Server) {
++		if len(ip) != 0 {
++			s.bindIP = make(net.IP, 0, len(ip))
++			s.bindIP = append(s.bindIP, ip...)
++		}
++	}
++}
++
++// WithLogger can be used to provide a custom log target.
++// Defaults to io.Discard.
++func WithLogger(l Logger) Option {
++	return func(s *Server) {
++		s.logger = l
++	}
++}
++
++// WithDial Optional function for dialing out.
++// The callback set by WithDialAndRequest will be called first.
++func WithDial(dial func(ctx context.Context, network, addr string) (net.Conn, error)) Option {
++	return func(s *Server) {
++		s.dial = dial
++	}
++}
++
++// WithDialAndRequest Optional function for dialing out with the access of request detail.
++func WithDialAndRequest(
++	dial func(ctx context.Context, network, addr string, request *Request) (net.Conn, error),
++) Option {
++	return func(s *Server) {
++		s.dialWithRequest = dial
++	}
++}
++
++// WithGPool can be provided to do custom goroutine pool.
++func WithGPool(pool GPool) Option {
++	return func(s *Server) {
++		s.gPool = pool
++	}
++}
++
++// WithConnectHandle is used to handle a user's connect command
++func WithConnectHandle(h func(ctx context.Context, writer io.Writer, request *Request) error) Option {
++	return func(s *Server) {
++		s.userConnectHandle = h
++	}
++}
++
++// WithBindHandle is used to handle a user's bind command
++func WithBindHandle(h func(ctx context.Context, writer io.Writer, request *Request) error) Option {
++	return func(s *Server) {
++		s.userBindHandle = h
++	}
++}
++
++// WithAssociateHandle is used to handle a user's associate command
++func WithAssociateHandle(h func(ctx context.Context, writer io.Writer, request *Request) error) Option {
++	return func(s *Server) {
++		s.userAssociateHandle = h
++	}
++}
++
++// Handler is used to handle a user's commands
++type Handler func(ctx context.Context, writer io.Writer, request *Request) error
++
++// WithMiddleware is used to add interceptors in chain
++type Middleware func(ctx context.Context, writer io.Writer, request *Request) error
++
++// MiddlewareChain is used to add interceptors in chain
++type MiddlewareChain []Middleware
++
++// Execute is used to add interceptors in chain
++func (m MiddlewareChain) Execute(ctx context.Context, writer io.Writer, request *Request, last Handler) error {
++	if len(m) == 0 {
++		return nil
++	}
++	for i := 0; i < len(m); i++ {
++		if err := m[i](ctx, writer, request); err != nil {
++			return err
++		}
++	}
++	return last(ctx, writer, request)
++}
++
++// WithConnectMiddleware is used to add interceptors in chain
++func WithConnectMiddleware(m Middleware) Option {
++	return func(s *Server) {
++		s.userConnectMiddlewares = append(s.userConnectMiddlewares, m)
++	}
++}
++
++// WithBindMiddleware is used to add interceptors in chain
++func WithBindMiddleware(m Middleware) Option {
++	return func(s *Server) {
++		s.userBindMiddlewares = append(s.userBindMiddlewares, m)
++	}
++}
++
++// WithAssociateMiddleware is used to add interceptors in chain
++func WithAssociateMiddleware(m Middleware) Option {
++	return func(s *Server) {
++		s.userAssociateMiddlewares = append(s.userAssociateMiddlewares, m)
++	}
++}
++
++// WithUseBindIpBaseResolveAsUdpAddr is used to resolve bindIP as udp address
++// default false, use  &net.UDPAddr{IP: request.LocalAddr.(*net.TCPAddr).IP, Port: 0}
++func WithUseBindIpBaseResolveAsUdpAddr(b bool) Option {
++	return func(s *Server) {
++		s.useBindIpBaseResolveAsUdpAddr = b
++	}
++}
+diff --git a/third_party/go-socks5/resolver.go b/third_party/go-socks5/resolver.go
+new file mode 100644
+index 0000000..cb9d122
+--- /dev/null
++++ b/third_party/go-socks5/resolver.go
+@@ -0,0 +1,23 @@
++package socks5
++
++import (
++	"context"
++	"net"
++)
++
++// NameResolver is used to implement custom name resolution
++type NameResolver interface {
++	Resolve(ctx context.Context, name string) (context.Context, net.IP, error)
++}
++
++// DNSResolver uses the system DNS to resolve host names
++type DNSResolver struct{}
++
++// Resolve implement interface NameResolver
++func (d DNSResolver) Resolve(ctx context.Context, name string) (context.Context, net.IP, error) {
++	addr, err := net.ResolveIPAddr("ip", name)
++	if err != nil {
++		return ctx, nil, err
++	}
++	return ctx, addr.IP, err
++}
+diff --git a/third_party/go-socks5/resolver_test.go b/third_party/go-socks5/resolver_test.go
+new file mode 100644
+index 0000000..c91aab8
+--- /dev/null
++++ b/third_party/go-socks5/resolver_test.go
+@@ -0,0 +1,18 @@
++package socks5
++
++import (
++	"context"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestDNSResolver(t *testing.T) {
++	d := DNSResolver{}
++	ctx := context.Background()
++
++	_, addr, err := d.Resolve(ctx, "localhost")
++	require.NoError(t, err)
++	assert.True(t, addr.IsLoopback())
++}
+diff --git a/third_party/go-socks5/ruleset.go b/third_party/go-socks5/ruleset.go
+new file mode 100644
+index 0000000..e701cbd
+--- /dev/null
++++ b/third_party/go-socks5/ruleset.go
+@@ -0,0 +1,48 @@
++package socks5
++
++import (
++	"context"
++
++	"github.com/things-go/go-socks5/statute"
++)
++
++// RuleSet is used to provide custom rules to allow or prohibit actions
++type RuleSet interface {
++	Allow(ctx context.Context, req *Request) (context.Context, bool)
++}
++
++// PermitCommand is an implementation of the RuleSet which
++// enables filtering supported commands
++type PermitCommand struct {
++	EnableConnect   bool
++	EnableBind      bool
++	EnableAssociate bool
++}
++
++// NewPermitNone returns a RuleSet which disallows all types of connections
++func NewPermitNone() RuleSet {
++	return &PermitCommand{false, false, false}
++}
++
++// NewPermitAll returns a RuleSet which allows all types of connections
++func NewPermitAll() RuleSet {
++	return &PermitCommand{true, true, true}
++}
++
++// NewPermitConnAndAss returns a RuleSet which allows Connect and Associate connection
++func NewPermitConnAndAss() RuleSet {
++	return &PermitCommand{true, false, true}
++}
++
++// Allow implement interface RuleSet
++func (p *PermitCommand) Allow(ctx context.Context, req *Request) (context.Context, bool) {
++	switch req.Command {
++	case statute.CommandConnect:
++		return ctx, p.EnableConnect
++	case statute.CommandBind:
++		return ctx, p.EnableBind
++	case statute.CommandAssociate:
++		return ctx, p.EnableAssociate
++	}
++	return ctx, false
++}
+diff --git a/third_party/go-socks5/ruleset_test.go b/third_party/go-socks5/ruleset_test.go
+new file mode 100644
+index 0000000..8d7d0ee
+--- /dev/null
++++ b/third_party/go-socks5/ruleset_test.go
+@@ -0,0 +1,47 @@
++package socks5
++
++import (
++	"context"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/things-go/go-socks5/statute"
++)
++
++func TestPermitCommand(t *testing.T) {
++	var r RuleSet
++	var ok bool
++
++	ctx := context.Background()
++
++	r = NewPermitAll()
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: statute.CommandConnect}})
++	require.True(t, ok)
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: statute.CommandBind}})
++	require.True(t, ok)
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: statute.CommandAssociate}})
++	require.True(t, ok)
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: 0x00}})
++	require.False(t, ok)
++
++	r = NewPermitConnAndAss()
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: statute.CommandConnect}})
++	require.True(t, ok)
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: statute.CommandBind}})
++	require.False(t, ok)
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: statute.CommandAssociate}})
++	require.True(t, ok)
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: 0x00}})
++	require.False(t, ok)
++
++	r = NewPermitNone()
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: statute.CommandConnect}})
++	require.False(t, ok)
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: statute.CommandBind}})
++	require.False(t, ok)
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: statute.CommandAssociate}})
++	require.False(t, ok)
++	_, ok = r.Allow(ctx, &Request{Request: statute.Request{Command: 0x00}})
++	require.False(t, ok)
++}
+diff --git a/third_party/go-socks5/server.go b/third_party/go-socks5/server.go
+new file mode 100644
+index 0000000..4f9a48c
+--- /dev/null
++++ b/third_party/go-socks5/server.go
+@@ -0,0 +1,209 @@
++package socks5
++
++import (
++	"bufio"
++	"context"
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"io"
++	"log"
++	"net"
++	"time"
++
++	"github.com/things-go/go-socks5/bufferpool"
++	"github.com/things-go/go-socks5/statute"
++)
++
++// GPool is used to implement custom goroutine pool default use goroutine
++type GPool interface {
++	Submit(f func()) error
++}
++
++// Server is responsible for accepting connections and handling
++// the details of the SOCKS5 protocol
++type Server struct {
++	// authMethods can be provided to implement authentication
++	// By default, "no-auth" mode is enabled.
++	// For password-based auth use UserPassAuthenticator.
++	authMethods []Authenticator
++	// If provided, username/password authentication is enabled,
++	// by appending a UserPassAuthenticator to AuthMethods. If not provided,
++	// and authMethods is nil, then "no-auth" mode is enabled.
++	credentials CredentialStore
++	// resolver can be provided to do custom name resolution.
++	// Defaults to DNSResolver if not provided.
++	resolver NameResolver
++	// rules is provided to enable custom logic around permitting
++	// various commands. If not provided, NewPermitAll is used.
++	rules RuleSet
++	// rewriter can be used to transparently rewrite addresses.
++	// This is invoked before the RuleSet is invoked.
++	// Defaults to NoRewrite.
++	rewriter AddressRewriter
++	// bindIP is used for bind or udp associate
++	bindIP net.IP
++	// useBindIpResolveAsUdpAddr is used to resolve bindIP as udp address
++	// default false, use  &net.UDPAddr{IP: request.LocalAddr.(*net.TCPAddr).IP, Port: 0}
++	useBindIpBaseResolveAsUdpAddr bool
++	// logger can be used to provide a custom log target.
++	// Defaults to io.Discard.
++	logger Logger
++	// Optional function for dialing out.
++	// The callback set by dialWithRequest will be called first.
++	dial func(ctx context.Context, network, addr string) (net.Conn, error)
++	// Optional function for dialing out with the access of request detail.
++	dialWithRequest func(ctx context.Context, network, addr string, request *Request) (net.Conn, error)
++	// connectHalfCloseTimeout, when positive, bounds how long a CONNECT
++	// session waits for the other direction after one direction finished.
++	connectHalfCloseTimeout time.Duration
++	// udpIdleTimeout, when positive, closes an ASSOCIATE session to one
++	// destination after this long without a datagram from it.
++	udpIdleTimeout time.Duration
++	// buffer pool
++	bufferPool bufferpool.BufPool
++	// goroutine pool
++	gPool GPool
++	// user's handle
++	userConnectHandle   func(ctx context.Context, writer io.Writer, request *Request) error
++	userBindHandle      func(ctx context.Context, writer io.Writer, request *Request) error
++	userAssociateHandle func(ctx context.Context, writer io.Writer, request *Request) error
++	// user's middleware
++	userConnectMiddlewares   MiddlewareChain
++	userBindMiddlewares      MiddlewareChain
++	userAssociateMiddlewares MiddlewareChain
++}
++
++// NewServer creates a new Server
++func NewServer(opts ...Option) *Server {
++	srv := &Server{
++		authMethods: []Authenticator{},
++		bufferPool:  bufferpool.NewPool(32 * 1024),
++		resolver:    DNSResolver{},
++		rules:       NewPermitAll(),
++		logger:      NewLogger(log.New(io.Discard, "socks5: ", log.LstdFlags)),
++	}
++
++	for _, opt := range opts {
++		opt(srv)
++	}
++
++	// Ensure we have at least one authentication method enabled
++	if (len(srv.authMethods) == 0) && srv.credentials != nil {
++		srv.authMethods = []Authenticator{&UserPassAuthenticator{srv.credentials}}
++	}
++	if len(srv.authMethods) == 0 {
++		srv.authMethods = []Authenticator{&NoAuthAuthenticator{}}
++	}
++
++	return srv
++}
++
++// ListenAndServe is used to create a listener and serve on it
++func (sf *Server) ListenAndServe(network, addr string) error {
++	l, err := net.Listen(network, addr) // nolint: noctx
++	if err != nil {
++		return err
++	}
++	return sf.Serve(l)
++}
++
++// ListenAndServeTLS is used to create a TLS listener and serve on it
++func (sf *Server) ListenAndServeTLS(network, addr string, c *tls.Config) error {
++	l, err := tls.Listen(network, addr, c)
++	if err != nil {
++		return err
++	}
++	return sf.Serve(l)
++}
++
++// Serve is used to serve connections from a listener
++func (sf *Server) Serve(l net.Listener) error {
++	defer l.Close() // nolint: errcheck
++	for {
++		conn, err := l.Accept()
++		if err != nil {
++			return err
++		}
++		sf.goFunc(func() {
++			if err := sf.ServeConn(conn); err != nil {
++				sf.logger.Errorf("server: %v", err)
++			}
++		})
++	}
++}
++
++// ServeConn is used to serve a single connection.
++func (sf *Server) ServeConn(conn net.Conn) error {
++	var authContext *AuthContext
++
++	defer conn.Close() // nolint: errcheck
++
++	bufConn := bufio.NewReader(conn)
++
++	mr, err := statute.ParseMethodRequest(bufConn)
++	if err != nil {
++		return err
++	}
++	if mr.Ver != statute.VersionSocks5 {
++		return statute.ErrNotSupportVersion
++	}
++
++	// Authenticate the connection
++	userAddr := ""
++	if conn.RemoteAddr() != nil {
++		userAddr = conn.RemoteAddr().String()
++	}
++	authContext, err = sf.authenticate(conn, bufConn, userAddr, mr.Methods)
++	if err != nil {
++		return fmt.Errorf("failed to authenticate: %w", err)
++	}
++
++	// The client request detail
++	request, err := ParseRequest(bufConn)
++	if err != nil {
++		if errors.Is(err, statute.ErrUnrecognizedAddrType) {
++			if err := SendReply(conn, statute.RepAddrTypeNotSupported, nil); err != nil {
++				return fmt.Errorf("failed to send reply %w", err)
++			}
++		}
++		return fmt.Errorf("failed to read destination address, %w", err)
++	}
++
++	if request.Request.Command != statute.CommandConnect && // nolint: staticcheck
++		request.Request.Command != statute.CommandBind && // nolint: staticcheck
++		request.Request.Command != statute.CommandAssociate { // nolint: staticcheck
++		if err := SendReply(conn, statute.RepCommandNotSupported, nil); err != nil {
++			return fmt.Errorf("failed to send reply, %v", err)
++		}
++		return fmt.Errorf("unrecognized command[%d]", request.Request.Command) // nolint: staticcheck
++	}
++
++	request.AuthContext = authContext
++	request.LocalAddr = conn.LocalAddr()
++	request.RemoteAddr = conn.RemoteAddr()
++	// Process the client request
++	return sf.handleRequest(conn, request)
++}
++
++// authenticate is used to handle connection authentication
++func (sf *Server) authenticate(conn io.Writer, bufConn io.Reader,
++	userAddr string, methods []byte) (*AuthContext, error) {
++	// Select a usable method
++	for _, auth := range sf.authMethods {
++		for _, method := range methods {
++			if auth.GetCode() == method {
++				return auth.Authenticate(bufConn, conn, userAddr)
++			}
++		}
++	}
++	// No usable method found
++	conn.Write([]byte{statute.VersionSocks5, statute.MethodNoAcceptable}) //nolint: errcheck
++	return nil, statute.ErrNoSupportedAuth
++}
++
++func (sf *Server) goFunc(f func()) {
++	if sf.gPool == nil || sf.gPool.Submit(f) != nil {
++		go f()
++	}
++}
+diff --git a/third_party/go-socks5/server_test.go b/third_party/go-socks5/server_test.go
+new file mode 100644
+index 0000000..3050091
+--- /dev/null
++++ b/third_party/go-socks5/server_test.go
+@@ -0,0 +1,965 @@
++package socks5
++
++import (
++	"bytes"
++	"context"
++	"encoding/binary"
++	"errors"
++	"io"
++	"log"
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/net/proxy"
++
++	"github.com/things-go/go-socks5/statute"
++)
++
++func TestSOCKS5_Connect(t *testing.T) {
++	t.Run("connect", func(t *testing.T) {
++		// Create a local listener
++		l, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
++		require.NoError(t, err)
++
++		go func() {
++			conn, err := l.Accept()
++			require.NoError(t, err)
++			defer conn.Close() // nolint: errcheck
++
++			buf := make([]byte, 4)
++			_, err = io.ReadAtLeast(conn, buf, 4)
++			require.NoError(t, err)
++			assert.Equal(t, []byte("ping"), buf)
++
++			conn.Write([]byte("pong")) //nolint: errcheck
++		}()
++		lAddr := l.Addr().(*net.TCPAddr)
++
++		// Create a socks server with UserPass auth.
++		cator := UserPassAuthenticator{StaticCredentials{"foo": "bar"}}
++		srv := NewServer(
++			WithAuthMethods([]Authenticator{cator}),
++			WithLogger(NewLogger(log.New(os.Stdout, "socks5: ", log.LstdFlags))),
++			WithDialAndRequest(func(ctx context.Context, network, addr string, request *Request) (net.Conn, error) {
++				require.Equal(t, network, "tcp")
++				require.Equal(t, addr, lAddr.String())
++				return net.Dial(network, addr) // nolint: noctx
++			}),
++		)
++
++		// Start listening
++		go func() {
++			err := srv.ListenAndServe("tcp", "127.0.0.1:12365")
++			require.NoError(t, err)
++		}()
++		time.Sleep(10 * time.Millisecond)
++
++		// Get a local conn
++		conn, err := net.Dial("tcp", "127.0.0.1:12365") // nolint: noctx
++		require.NoError(t, err)
++
++		// Connect, auth and connec to local
++		req := bytes.NewBuffer(
++			[]byte{
++				statute.VersionSocks5, 2, statute.MethodNoAuth, statute.MethodUserPassAuth, // methods
++				statute.UserPassAuthVersion, 3, 'f', 'o', 'o', 3, 'b', 'a', 'r', // userpass auth
++			})
++		reqHead := statute.Request{
++			Version:  statute.VersionSocks5,
++			Command:  statute.CommandConnect,
++			Reserved: 0,
++			DstAddr: statute.AddrSpec{
++				FQDN:     "",
++				IP:       net.ParseIP("127.0.0.1"),
++				Port:     lAddr.Port,
++				AddrType: statute.ATYPIPv4,
++			},
++		}
++		req.Write(reqHead.Bytes())
++		// Send a ping
++		req.WriteString("ping")
++
++		// Send all the bytes
++		conn.Write(req.Bytes()) //nolint: errcheck
++
++		// Verify response
++		expected := []byte{
++			statute.VersionSocks5, statute.MethodUserPassAuth, // response use UserPass auth
++			statute.UserPassAuthVersion, statute.AuthSuccess, // response auth success
++		}
++		rspHead := statute.Request{
++			Version:  statute.VersionSocks5,
++			Command:  statute.RepSuccess,
++			Reserved: 0,
++			DstAddr: statute.AddrSpec{
++				FQDN:     "",
++				IP:       net.ParseIP("127.0.0.1"),
++				Port:     0,
++				AddrType: statute.ATYPIPv4,
++			},
++		}
++		expected = append(expected, rspHead.Bytes()...)
++		expected = append(expected, []byte("pong")...)
++
++		out := make([]byte, len(expected))
++		conn.SetDeadline(time.Now().Add(time.Second)) //nolint: errcheck
++		_, err = io.ReadFull(conn, out)
++		conn.SetDeadline(time.Time{}) //nolint: errcheck
++		require.NoError(t, err)
++		// Ignore the port
++		out[12] = 0
++		out[13] = 0
++		assert.Equal(t, expected, out)
++	})
++
++	t.Run("connect/customerHandler", func(t *testing.T) {
++		// Create a local listener
++		l, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
++		require.NoError(t, err)
++
++		go func() {
++			conn, err := l.Accept()
++			require.NoError(t, err)
++			defer conn.Close() // nolint: errcheck
++
++			buf := make([]byte, 4)
++			_, err = io.ReadAtLeast(conn, buf, 4)
++			require.NoError(t, err)
++			assert.Equal(t, []byte("ping"), buf)
++
++			conn.Write([]byte("pong")) //nolint: errcheck
++		}()
++		lAddr := l.Addr().(*net.TCPAddr)
++
++		// Create a socks server with UserPass auth.
++		cator := UserPassAuthenticator{StaticCredentials{"foo": "bar"}}
++		srv := NewServer(
++			WithAuthMethods([]Authenticator{cator}),
++			WithLogger(NewLogger(log.New(os.Stdout, "socks5: ", log.LstdFlags))),
++			WithDialAndRequest(func(ctx context.Context, network, addr string, request *Request) (net.Conn, error) {
++				require.Equal(t, network, "tcp")
++				require.Equal(t, addr, lAddr.String())
++				return net.Dial(network, addr) // nolint: noctx
++			}),
++			WithConnectHandle(func(ctx context.Context, writer io.Writer, request *Request) error {
++				rsp := statute.Reply{
++					Version:  statute.VersionSocks5,
++					Response: 0x00,
++					BndAddr: statute.AddrSpec{
++						FQDN:     "",
++						IP:       net.ParseIP("127.0.0.1"),
++						Port:     0,
++						AddrType: statute.ATYPIPv4,
++					},
++				}
++				_, err := writer.Write(rsp.Bytes())
++				writer.Write([]byte("gotcha!")) // nolint: errcheck
++				if w, ok := writer.(closeWriter); ok {
++					w.CloseWrite() // nolint: errcheck
++				}
++				return err
++			}),
++		)
++
++		// Start listening
++		go func() {
++			err := srv.ListenAndServe("tcp", "127.0.0.1:12369")
++			require.NoError(t, err)
++		}()
++		time.Sleep(10 * time.Millisecond)
++
++		// Get a local conn
++		conn, err := net.Dial("tcp", "127.0.0.1:12369") // nolint: noctx
++		require.NoError(t, err)
++
++		// Connect, auth and connec to local
++		req := bytes.NewBuffer(
++			[]byte{
++				statute.VersionSocks5, 2, statute.MethodNoAuth, statute.MethodUserPassAuth, // methods
++				statute.UserPassAuthVersion, 3, 'f', 'o', 'o', 3, 'b', 'a', 'r', // userpass auth
++			})
++		reqHead := statute.Request{
++			Version:  statute.VersionSocks5,
++			Command:  statute.CommandConnect,
++			Reserved: 0,
++			DstAddr: statute.AddrSpec{
++				FQDN:     "",
++				IP:       net.ParseIP("127.0.0.1"),
++				Port:     lAddr.Port,
++				AddrType: statute.ATYPIPv4,
++			},
++		}
++		req.Write(reqHead.Bytes())
++		// Send a ping
++		req.WriteString("ping")
++
++		// Send all the bytes
++		conn.Write(req.Bytes()) //nolint: errcheck
++
++		// Verify response
++		expected := []byte{
++			statute.VersionSocks5, statute.MethodUserPassAuth, // response use UserPass auth
++			statute.UserPassAuthVersion, statute.AuthSuccess, // response auth success
++		}
++		rspHead := statute.Request{
++			Version:  statute.VersionSocks5,
++			Command:  statute.RepSuccess,
++			Reserved: 0,
++			DstAddr: statute.AddrSpec{
++				FQDN:     "",
++				IP:       net.ParseIP("127.0.0.1"),
++				Port:     0,
++				AddrType: statute.ATYPIPv4,
++			},
++		}
++		expected = append(expected, rspHead.Bytes()...)
++		expected = append(expected, []byte("gotcha!")...)
++
++		out := make([]byte, len(expected))
++		conn.SetDeadline(time.Now().Add(time.Second)) //nolint: errcheck
++		_, err = io.ReadFull(conn, out)
++		conn.SetDeadline(time.Time{}) //nolint: errcheck
++		require.NoError(t, err)
++		// Ignore the port
++		out[12] = 0
++		out[13] = 0
++		assert.Equal(t, expected, out)
++	})
++
++	t.Run("connect/withMiddleware", func(t *testing.T) {
++		var middlewareCalled bool
++
++		// Create a local listener
++		l, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
++		require.NoError(t, err)
++
++		go func() {
++			conn, err := l.Accept()
++			require.NoError(t, err)
++			defer conn.Close() // nolint: errcheck
++
++			buf := make([]byte, 4)
++			_, err = io.ReadAtLeast(conn, buf, 4)
++			require.NoError(t, err)
++			assert.Equal(t, []byte("ping"), buf)
++
++			conn.Write([]byte("pong")) //nolint: errcheck
++		}()
++		lAddr := l.Addr().(*net.TCPAddr)
++
++		// Create a socks server with UserPass auth.
++		cator := UserPassAuthenticator{StaticCredentials{"foo": "bar"}}
++		srv := NewServer(
++			WithAuthMethods([]Authenticator{cator}),
++			WithLogger(NewLogger(log.New(os.Stdout, "socks5: ", log.LstdFlags))),
++			WithDialAndRequest(func(ctx context.Context, network, addr string, request *Request) (net.Conn, error) {
++				require.Equal(t, network, "tcp")
++				require.Equal(t, addr, lAddr.String())
++				return net.Dial(network, addr) // nolint: noctx
++			}),
++			WithConnectMiddleware(func(ctx context.Context, writer io.Writer, request *Request) error {
++				middlewareCalled = true
++				require.Equal(t, request.LocalAddr.String(), `127.0.0.1:12366`)
++				return nil
++			}),
++		)
++
++		// Start listening
++		go func() {
++			err := srv.ListenAndServe("tcp", "127.0.0.1:12366")
++			require.NoError(t, err)
++		}()
++		time.Sleep(10 * time.Millisecond)
++
++		// Get a local conn
++		conn, err := net.Dial("tcp", "127.0.0.1:12366") // nolint: noctx
++		require.NoError(t, err)
++
++		// Connect, auth and connec to local
++		req := bytes.NewBuffer(
++			[]byte{
++				statute.VersionSocks5, 2, statute.MethodNoAuth, statute.MethodUserPassAuth, // methods
++				statute.UserPassAuthVersion, 3, 'f', 'o', 'o', 3, 'b', 'a', 'r', // userpass auth
++			})
++		reqHead := statute.Request{
++			Version:  statute.VersionSocks5,
++			Command:  statute.CommandConnect,
++			Reserved: 0,
++			DstAddr: statute.AddrSpec{
++				FQDN:     "",
++				IP:       net.ParseIP("127.0.0.1"),
++				Port:     lAddr.Port,
++				AddrType: statute.ATYPIPv4,
++			},
++		}
++		req.Write(reqHead.Bytes())
++		// Send a ping
++		req.WriteString("ping")
++
++		// Send all the bytes
++		conn.Write(req.Bytes()) //nolint: errcheck
++
++		// Verify response
++		expected := []byte{
++			statute.VersionSocks5, statute.MethodUserPassAuth, // response use UserPass auth
++			statute.UserPassAuthVersion, statute.AuthSuccess, // response auth success
++		}
++		rspHead := statute.Request{
++			Version:  statute.VersionSocks5,
++			Command:  statute.RepSuccess,
++			Reserved: 0,
++			DstAddr: statute.AddrSpec{
++				FQDN:     "",
++				IP:       net.ParseIP("127.0.0.1"),
++				Port:     0,
++				AddrType: statute.ATYPIPv4,
++			},
++		}
++		expected = append(expected, rspHead.Bytes()...)
++		expected = append(expected, []byte("pong")...)
++
++		out := make([]byte, len(expected))
++		conn.SetDeadline(time.Now().Add(time.Second)) //nolint: errcheck
++		_, err = io.ReadFull(conn, out)
++		conn.SetDeadline(time.Time{}) //nolint: errcheck
++		require.NoError(t, err)
++		// Ignore the port
++		out[12] = 0
++		out[13] = 0
++		assert.Equal(t, expected, out)
++		assert.True(t, middlewareCalled, "middleware not called")
++	})
++
++	t.Run("connect/withMiddlewareError", func(t *testing.T) {
++		var middlewareCalled bool
++
++		// Create a local listener
++		l, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
++		require.NoError(t, err)
++
++		go func() {
++			conn, err := l.Accept()
++			require.NoError(t, err)
++			defer conn.Close() // nolint: errcheck
++
++			buf := make([]byte, 4)
++			_, err = io.ReadAtLeast(conn, buf, 4)
++			require.NoError(t, err)
++			assert.Equal(t, []byte("ping"), buf)
++
++			conn.Write([]byte("pong")) //nolint: errcheck
++		}()
++		lAddr := l.Addr().(*net.TCPAddr)
++
++		// Create a socks server with UserPass auth.
++		cator := UserPassAuthenticator{StaticCredentials{"foo": "bar"}}
++		srv := NewServer(
++			WithAuthMethods([]Authenticator{cator}),
++			WithLogger(NewLogger(log.New(os.Stdout, "socks5: ", log.LstdFlags))),
++			WithDialAndRequest(func(ctx context.Context, network, addr string, request *Request) (net.Conn, error) {
++				require.Equal(t, network, "tcp")
++				require.Equal(t, addr, lAddr.String())
++				return net.Dial(network, addr) // nolint: noctx
++			}),
++			WithConnectMiddleware(func(ctx context.Context, writer io.Writer, request *Request) error {
++				middlewareCalled = true
++				require.Equal(t, request.LocalAddr.String(), `127.0.0.1:12367`)
++				return errors.New("Address is blocked!")
++			}),
++		)
++
++		// Start listening
++		go func() {
++			err := srv.ListenAndServe("tcp", "127.0.0.1:12367")
++			require.NoError(t, err)
++		}()
++		time.Sleep(10 * time.Millisecond)
++
++		// Get a local conn
++		conn, err := net.Dial("tcp", "127.0.0.1:12367") // nolint: noctx
++		require.NoError(t, err)
++
++		// Connect, auth and connec to local
++		req := bytes.NewBuffer(
++			[]byte{
++				statute.VersionSocks5, 2, statute.MethodNoAuth, statute.MethodUserPassAuth, // methods
++				statute.UserPassAuthVersion, 3, 'f', 'o', 'o', 3, 'b', 'a', 'r', // userpass auth
++			})
++		reqHead := statute.Request{
++			Version:  statute.VersionSocks5,
++			Command:  statute.CommandConnect,
++			Reserved: 0,
++			DstAddr: statute.AddrSpec{
++				FQDN:     "",
++				IP:       net.ParseIP("127.0.0.1"),
++				Port:     lAddr.Port,
++				AddrType: statute.ATYPIPv4,
++			},
++		}
++		req.Write(reqHead.Bytes())
++		// Send a ping
++		req.WriteString("ping")
++
++		// Send all the bytes
++		conn.Write(req.Bytes()) //nolint: errcheck
++
++		// Verify response
++		expected := []byte{
++			statute.VersionSocks5, statute.MethodUserPassAuth, // response use UserPass auth
++			statute.UserPassAuthVersion, statute.AuthSuccess, // response auth success
++		}
++		rspHead := statute.Request{
++			Version:  statute.VersionSocks5,
++			Command:  statute.RepSuccess,
++			Reserved: 0,
++			DstAddr: statute.AddrSpec{
++				FQDN:     "",
++				IP:       net.ParseIP("127.0.0.1"),
++				Port:     0,
++				AddrType: statute.ATYPIPv4,
++			},
++		}
++		expected = append(expected, rspHead.Bytes()...)
++		expected = append(expected, []byte("pong")...)
++
++		out := make([]byte, len(expected))
++		conn.SetDeadline(time.Now().Add(time.Second)) //nolint: errcheck
++		_, err = io.ReadFull(conn, out)
++		conn.SetDeadline(time.Time{}) //nolint: errcheck
++		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
++		assert.Equal(t, []byte{0x5, 0x2, 0x1, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}, out)
++		assert.True(t, middlewareCalled, "middleware not called")
++	})
++}
++
++func TestSOCKS5_Associate(t *testing.T) {
++	t.Run("associate", func(t *testing.T) {
++		locIP := net.ParseIP("127.0.0.1")
++		// Create a local listener
++		serverAddr := &net.UDPAddr{IP: locIP, Port: 12399}
++		server, err := net.ListenUDP("udp", serverAddr)
++		require.NoError(t, err)
++		defer server.Close() // nolint: errcheck
++
++		go func() {
++			buf := make([]byte, 2048)
++			for {
++				n, remote, err := server.ReadFrom(buf)
++				if err != nil {
++					return
++				}
++				require.Equal(t, []byte("ping"), buf[:n])
++
++				server.WriteTo([]byte("pong"), remote) //nolint: errcheck
++			}
++		}()
++
++		clientAddr := &net.UDPAddr{IP: locIP, Port: 12499}
++		client, err := net.ListenUDP("udp", clientAddr)
++		require.NoError(t, err)
++		defer client.Close() // nolint: errcheck
++
++		// Create a socks server
++		cator := UserPassAuthenticator{StaticCredentials{"foo": "bar"}}
++		proxySrv := NewServer(
++			WithAuthMethods([]Authenticator{cator}),
++			WithLogger(NewLogger(log.New(os.Stdout, "socks5: ", log.LstdFlags))),
++		)
++		// Start listening
++		go func() {
++			err := proxySrv.ListenAndServe("tcp", "127.0.0.1:12355")
++			require.NoError(t, err)
++		}()
++		time.Sleep(10 * time.Millisecond)
++
++		// Get a local conn
++		conn, err := net.Dial("tcp", "127.0.0.1:12355") // nolint: noctx
++		require.NoError(t, err)
++
++		// Connect, auth and connec to local
++		req := bytes.NewBuffer(
++			[]byte{
++				statute.VersionSocks5, 2, statute.MethodNoAuth, statute.MethodUserPassAuth,
++				statute.UserPassAuthVersion, 3, 'f', 'o', 'o', 3, 'b', 'a', 'r',
++			})
++		reqHead := statute.Request{
++			Version:  statute.VersionSocks5,
++			Command:  statute.CommandAssociate,
++			Reserved: 0,
++			DstAddr: statute.AddrSpec{
++				FQDN:     "",
++				IP:       clientAddr.IP,
++				Port:     clientAddr.Port,
++				AddrType: statute.ATYPIPv4,
++			},
++		}
++		req.Write(reqHead.Bytes())
++		// Send all the bytes
++		conn.Write(req.Bytes()) //nolint: errcheck
++
++		// Verify response
++		expected := []byte{
++			statute.VersionSocks5, statute.MethodUserPassAuth, // use user password auth
++			statute.UserPassAuthVersion, statute.AuthSuccess, // response auth success
++		}
++
++		out := make([]byte, len(expected))
++		conn.SetDeadline(time.Now().Add(time.Second)) //nolint: errcheck
++		_, err = io.ReadFull(conn, out)
++		conn.SetDeadline(time.Time{}) //nolint: errcheck
++		require.NoError(t, err)
++		require.Equal(t, expected, out)
++
++		rspHead, err := statute.ParseReply(conn)
++		require.NoError(t, err)
++		require.Equal(t, statute.VersionSocks5, rspHead.Version)
++		require.Equal(t, statute.RepSuccess, rspHead.Response)
++
++		ipByte := []byte(serverAddr.IP.To4())
++		portByte := make([]byte, 2)
++		binary.BigEndian.PutUint16(portByte, uint16(serverAddr.Port))
++
++		msgBytes := []byte{0, 0, 0, statute.ATYPIPv4}
++		msgBytes = append(msgBytes, ipByte...)
++		msgBytes = append(msgBytes, portByte...)
++		msgBytes = append(msgBytes, []byte("ping")...)
++		client.WriteTo(msgBytes, &net.UDPAddr{IP: locIP, Port: rspHead.BndAddr.Port}) //nolint: errcheck
++		// t.Logf("proxy bind listen port: %d", rspHead.BndAddr.Port)
++		response := make([]byte, 1024)
++		n, _, err := client.ReadFrom(response)
++		require.NoError(t, err)
++		assert.Equal(t, []byte("pong"), response[n-4:n])
++		time.Sleep(time.Second * 1)
++	})
++
++	t.Run("associate/withMiddleware", func(t *testing.T) {
++		var middlewareCalled bool
++
++		locIP := net.ParseIP("127.0.0.1")
++		// Create a local listener
++		serverAddr := &net.UDPAddr{IP: locIP, Port: 12399}
++		server, err := net.ListenUDP("udp", serverAddr)
++		require.NoError(t, err)
++		defer server.Close() // nolint: errcheck
++
++		go func() {
++			buf := make([]byte, 2048)
++			for {
++				n, remote, err := server.ReadFrom(buf)
++				if err != nil {
++					return
++				}
++				require.Equal(t, []byte("ping"), buf[:n])
++
++				server.WriteTo([]byte("pong"), remote) //nolint: errcheck
++			}
++		}()
++
++		clientAddr := &net.UDPAddr{IP: locIP, Port: 12499}
++		client, err := net.ListenUDP("udp", clientAddr)
++		require.NoError(t, err)
++		defer client.Close() // nolint: errcheck
++
++		// Create a socks server
++		cator := UserPassAuthenticator{StaticCredentials{"foo": "bar"}}
++		proxySrv := NewServer(
++			WithAuthMethods([]Authenticator{cator}),
++			WithLogger(NewLogger(log.New(os.Stdout, "socks5: ", log.LstdFlags))),
++			WithAssociateMiddleware(func(ctx context.Context, writer io.Writer, request *Request) error {
++				require.Equal(t, request.DestAddr.Port, 12499)
++				middlewareCalled = true
++				return nil
++			}),
++		)
++		// Start listening
++		go func() {
++			err := proxySrv.ListenAndServe("tcp", "127.0.0.1:12356")
++			require.NoError(t, err)
++		}()
++		time.Sleep(10 * time.Millisecond)
++
++		// Get a local conn
++		conn, err := net.Dial("tcp", "127.0.0.1:12356") // nolint: noctx
++		require.NoError(t, err)
++
++		// Connect, auth and connec to local
++		req := bytes.NewBuffer(
++			[]byte{
++				statute.VersionSocks5, 2, statute.MethodNoAuth, statute.MethodUserPassAuth,
++				statute.UserPassAuthVersion, 3, 'f', 'o', 'o', 3, 'b', 'a', 'r',
++			})
++		reqHead := statute.Request{
++			Version:  statute.VersionSocks5,
++			Command:  statute.CommandAssociate,
++			Reserved: 0,
++			DstAddr: statute.AddrSpec{
++				FQDN:     "",
++				IP:       clientAddr.IP,
++				Port:     clientAddr.Port,
++				AddrType: statute.ATYPIPv4,
++			},
++		}
++		req.Write(reqHead.Bytes())
++		// Send all the bytes
++		conn.Write(req.Bytes()) //nolint: errcheck
++
++		// Verify response
++		expected := []byte{
++			statute.VersionSocks5, statute.MethodUserPassAuth, // use user password auth
++			statute.UserPassAuthVersion, statute.AuthSuccess, // response auth success
++		}
++
++		out := make([]byte, len(expected))
++		conn.SetDeadline(time.Now().Add(time.Second)) //nolint: errcheck
++		_, err = io.ReadFull(conn, out)
++		conn.SetDeadline(time.Time{}) //nolint: errcheck
++		require.NoError(t, err)
++		require.Equal(t, expected, out)
++
++		rspHead, err := statute.ParseReply(conn)
++		require.NoError(t, err)
++		require.Equal(t, statute.VersionSocks5, rspHead.Version)
++		require.Equal(t, statute.RepSuccess, rspHead.Response)
++
++		ipByte := []byte(serverAddr.IP.To4())
++		portByte := make([]byte, 2)
++		binary.BigEndian.PutUint16(portByte, uint16(serverAddr.Port))
++
++		msgBytes := []byte{0, 0, 0, statute.ATYPIPv4}
++		msgBytes = append(msgBytes, ipByte...)
++		msgBytes = append(msgBytes, portByte...)
++		msgBytes = append(msgBytes, []byte("ping")...)
++		client.WriteTo(msgBytes, &net.UDPAddr{IP: locIP, Port: rspHead.BndAddr.Port}) //nolint: errcheck
++		// t.Logf("proxy bind listen port: %d", rspHead.BndAddr.Port)
++		response := make([]byte, 1024)
++		n, _, err := client.ReadFrom(response)
++		require.NoError(t, err)
++		assert.Equal(t, []byte("pong"), response[n-4:n])
++		assert.True(t, middlewareCalled, "middleware not called")
++		time.Sleep(time.Second * 1)
++	})
++}
++
++func Test_SocksWithProxy(t *testing.T) {
++	// Create a local listener
++	l, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
++	require.NoError(t, err)
++
++	go func() {
++		conn, err := l.Accept()
++		require.NoError(t, err)
++		defer conn.Close() // nolint: errcheck
++
++		buf := make([]byte, 4)
++		_, err = io.ReadAtLeast(conn, buf, 4)
++		require.NoError(t, err)
++		require.Equal(t, []byte("ping"), buf)
++
++		conn.Write([]byte("pong")) //nolint: errcheck
++	}()
++	lAddr := l.Addr().(*net.TCPAddr)
++
++	// Create a socks server with UserPass auth.
++	cator := UserPassAuthenticator{StaticCredentials{"foo": "bar"}}
++	serv := NewServer(
++		WithAuthMethods([]Authenticator{cator}),
++		WithLogger(NewLogger(log.New(os.Stdout, "socks5: ", log.LstdFlags))),
++	)
++	// Start socks server
++	go func() {
++		err := serv.ListenAndServe("tcp", "127.0.0.1:12395")
++		require.NoError(t, err)
++	}()
++	time.Sleep(10 * time.Millisecond)
++
++	// client
++	dial, err := proxy.SOCKS5("tcp", "127.0.0.1:12395", &proxy.Auth{User: "foo", Password: "bar"}, proxy.Direct)
++	require.NoError(t, err)
++
++	// Connect, auth and connect to local
++	conn, err := dial.Dial("tcp", lAddr.String())
++	require.NoError(t, err)
++
++	// Send a ping
++	conn.Write([]byte("ping")) //nolint: errcheck
++
++	out := make([]byte, 4)
++	conn.SetDeadline(time.Now().Add(time.Second)) //nolint: errcheck
++	_, err = io.ReadFull(conn, out)
++	conn.SetDeadline(time.Time{}) //nolint: errcheck
++	require.NoError(t, err)
++	require.Equal(t, []byte("pong"), out)
++}
++
++/*****************************    auth        *******************************/
++
++func TestNoAuth_Server(t *testing.T) {
++	req := bytes.NewBuffer(nil)
++	rsp := new(bytes.Buffer)
++	s := NewServer(WithAuthMethods([]Authenticator{&NoAuthAuthenticator{}}))
++
++	ctx, err := s.authenticate(rsp, req, "", []byte{statute.MethodNoAuth})
++	require.NoError(t, err)
++	assert.Equal(t, statute.MethodNoAuth, ctx.Method)
++	assert.Equal(t, []byte{statute.VersionSocks5, statute.MethodNoAuth}, rsp.Bytes())
++}
++
++func TestPasswordAuth_Valid_Server(t *testing.T) {
++	req := bytes.NewBuffer([]byte{1, 3, 'f', 'o', 'o', 3, 'b', 'a', 'r'})
++	rsp := new(bytes.Buffer)
++	cator := UserPassAuthenticator{
++		StaticCredentials{"foo": "bar"},
++	}
++	s := NewServer(WithAuthMethods([]Authenticator{cator}))
++
++	ctx, err := s.authenticate(rsp, req, "", []byte{statute.MethodUserPassAuth})
++	require.NoError(t, err)
++	assert.Equal(t, statute.MethodUserPassAuth, ctx.Method)
++
++	val, ok := ctx.Payload["username"]
++	require.True(t, ok)
++	require.Equal(t, "foo", val)
++
++	val, ok = ctx.Payload["password"]
++	require.True(t, ok)
++	require.Equal(t, "bar", val)
++
++	assert.Equal(t, []byte{statute.VersionSocks5, statute.MethodUserPassAuth, 1, statute.AuthSuccess}, rsp.Bytes())
++}
++
++func TestPasswordAuth_Invalid_Server(t *testing.T) {
++	req := bytes.NewBuffer([]byte{1, 3, 'f', 'o', 'o', 3, 'b', 'a', 'z'})
++	rsp := new(bytes.Buffer)
++	cator := UserPassAuthenticator{
++		StaticCredentials{"foo": "bar"},
++	}
++	s := NewServer(WithAuthMethods([]Authenticator{cator}))
++
++	ctx, err := s.authenticate(rsp, req, "", []byte{statute.MethodNoAuth, statute.MethodUserPassAuth})
++	require.True(t, errors.Is(err, statute.ErrUserAuthFailed))
++	require.Nil(t, ctx)
++
++	assert.Equal(t, []byte{statute.VersionSocks5, statute.MethodUserPassAuth, 1, statute.AuthFailure}, rsp.Bytes())
++}
++
++func TestNoSupportedAuth_Server(t *testing.T) {
++	req := bytes.NewBuffer(nil)
++	rsp := new(bytes.Buffer)
++	cator := UserPassAuthenticator{
++		StaticCredentials{"foo": "bar"},
++	}
++
++	s := NewServer(WithAuthMethods([]Authenticator{cator}))
++
++	ctx, err := s.authenticate(rsp, req, "", []byte{statute.MethodNoAuth})
++	require.True(t, errors.Is(err, statute.ErrNoSupportedAuth))
++	require.Nil(t, ctx)
++
++	assert.Equal(t, []byte{statute.VersionSocks5, statute.MethodNoAcceptable}, rsp.Bytes())
++}
++
++// startServer serves srv on an ephemeral loopback port and returns its address.
++func startServer(t *testing.T, srv *Server) string {
++	t.Helper()
++	l, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
++	require.NoError(t, err)
++	t.Cleanup(func() { l.Close() }) // nolint: errcheck
++	go srv.Serve(l)                 // nolint: errcheck
++	return l.Addr().String()
++}
++
++// startUDPEcho answers every datagram with "pong" and returns its address.
++func startUDPEcho(t *testing.T) *net.UDPAddr {
++	t.Helper()
++	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	require.NoError(t, err)
++	t.Cleanup(func() { conn.Close() }) // nolint: errcheck
++	go func() {
++		buf := make([]byte, 2048)
++		for {
++			_, remote, err := conn.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			conn.WriteTo([]byte("pong"), remote) // nolint: errcheck
++		}
++	}()
++	return conn.LocalAddr().(*net.UDPAddr)
++}
++
++// associate opens a no-auth UDP ASSOCIATE and returns the control connection
++// and the relay address.
++func associate(t *testing.T, proxyAddr string) (net.Conn, *net.UDPAddr) {
++	t.Helper()
++	ctrl, err := net.Dial("tcp", proxyAddr) // nolint: noctx
++	require.NoError(t, err)
++	t.Cleanup(func() { ctrl.Close() }) // nolint: errcheck
++
++	req := statute.Request{
++		Version: statute.VersionSocks5,
++		Command: statute.CommandAssociate,
++		DstAddr: statute.AddrSpec{IP: net.IPv4zero, AddrType: statute.ATYPIPv4},
++	}
++	_, err = ctrl.Write(append([]byte{statute.VersionSocks5, 1, statute.MethodNoAuth}, req.Bytes()...))
++	require.NoError(t, err)
++
++	method := make([]byte, 2)
++	_, err = io.ReadFull(ctrl, method)
++	require.NoError(t, err)
++	rep, err := statute.ParseReply(ctrl)
++	require.NoError(t, err)
++	require.Equal(t, statute.RepSuccess, rep.Response)
++	return ctrl, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: rep.BndAddr.Port}
++}
++
++// exchange sends payload to dst through the relay and returns the reply data.
++func exchange(t *testing.T, client *net.UDPConn, relay *net.UDPAddr, dst string) ([]byte, error) {
++	t.Helper()
++	pk, err := statute.NewDatagram(dst, []byte("ping"))
++	require.NoError(t, err)
++	_, err = client.WriteTo(pk.Bytes(), relay)
++	require.NoError(t, err)
++
++	client.SetReadDeadline(time.Now().Add(2 * time.Second)) // nolint: errcheck
++	buf := make([]byte, 2048)
++	n, err := client.Read(buf)
++	if err != nil {
++		return nil, err
++	}
++	reply, err := statute.ParseDatagram(buf[:n])
++	require.NoError(t, err)
++	return reply.Data, nil
++}
++
++// failingConn is an outbound connection whose writes always fail.
++type failingConn struct {
++	closed chan struct{}
++	once   sync.Once
++}
++
++func (c *failingConn) Read([]byte) (int, error) {
++	<-c.closed
++	return 0, net.ErrClosed
++}
++func (c *failingConn) Write([]byte) (int, error)        { return 0, errors.New("unreachable") }
++func (c *failingConn) Close() error                     { c.once.Do(func() { close(c.closed) }); return nil }
++func (c *failingConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
++func (c *failingConn) RemoteAddr() net.Addr             { return &net.UDPAddr{} }
++func (c *failingConn) SetDeadline(time.Time) error      { return nil }
++func (c *failingConn) SetReadDeadline(time.Time) error  { return nil }
++func (c *failingConn) SetWriteDeadline(time.Time) error { return nil }
++
++func TestSOCKS5_Associate_FailedDestinationKeepsAssociation(t *testing.T) {
++	echo := startUDPEcho(t)
++	const unreachable = "127.0.0.1:9"
++	srv := NewServer(WithDial(func(ctx context.Context, network, addr string) (net.Conn, error) {
++		if addr == unreachable {
++			return &failingConn{closed: make(chan struct{})}, nil
++		}
++		var d net.Dialer
++		return d.DialContext(ctx, network, addr)
++	}))
++	_, relay := associate(t, startServer(t, srv))
++
++	client, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	require.NoError(t, err)
++	defer client.Close() // nolint: errcheck
++
++	pk, err := statute.NewDatagram(unreachable, []byte("ping"))
++	require.NoError(t, err)
++	_, err = client.WriteTo(pk.Bytes(), relay)
++	require.NoError(t, err)
++
++	reply, err := exchange(t, client, relay, echo.String())
++	require.NoError(t, err, "the association ended after one destination failed")
++	require.Equal(t, []byte("pong"), reply)
++}
++
++func TestSOCKS5_Associate_IdleTimeout(t *testing.T) {
++	echo := startUDPEcho(t)
++	var dials int32
++	srv := NewServer(
++		WithUDPIdleTimeout(100*time.Millisecond),
++		WithDial(func(ctx context.Context, network, addr string) (net.Conn, error) {
++			atomic.AddInt32(&dials, 1)
++			var d net.Dialer
++			return d.DialContext(ctx, network, addr)
++		}),
++	)
++	_, relay := associate(t, startServer(t, srv))
++
++	client, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	require.NoError(t, err)
++	defer client.Close() // nolint: errcheck
++
++	reply, err := exchange(t, client, relay, echo.String())
++	require.NoError(t, err)
++	require.Equal(t, []byte("pong"), reply)
++	require.EqualValues(t, 1, atomic.LoadInt32(&dials))
++
++	// The idle session is closed, and the next datagram opens a new one.
++	time.Sleep(400 * time.Millisecond)
++	reply, err = exchange(t, client, relay, echo.String())
++	require.NoError(t, err)
++	require.Equal(t, []byte("pong"), reply)
++	require.EqualValues(t, 2, atomic.LoadInt32(&dials))
++}
++
++func TestSOCKS5_Connect_HalfCloseTimeout(t *testing.T) {
++	// The target reads until the client half-closes, then never closes its side.
++	target, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
++	require.NoError(t, err)
++	defer target.Close() // nolint: errcheck
++	held := make(chan net.Conn, 1)
++	go func() {
++		conn, err := target.Accept()
++		if err != nil {
++			return
++		}
++		io.Copy(io.Discard, conn) // nolint: errcheck
++		held <- conn
++	}()
++	defer func() {
++		select {
++		case conn := <-held:
++			conn.Close() // nolint: errcheck
++		default:
++		}
++	}()
++
++	srv := NewServer(WithConnectHalfCloseTimeout(200 * time.Millisecond))
++	conn, err := net.Dial("tcp", startServer(t, srv)) // nolint: noctx
++	require.NoError(t, err)
++	defer conn.Close() // nolint: errcheck
++
++	targetAddr := target.Addr().(*net.TCPAddr)
++	req := statute.Request{
++		Version: statute.VersionSocks5,
++		Command: statute.CommandConnect,
++		DstAddr: statute.AddrSpec{IP: targetAddr.IP, Port: targetAddr.Port, AddrType: statute.ATYPIPv4},
++	}
++	_, err = conn.Write(append([]byte{statute.VersionSocks5, 1, statute.MethodNoAuth}, req.Bytes()...))
++	require.NoError(t, err)
++	method := make([]byte, 2)
++	_, err = io.ReadFull(conn, method)
++	require.NoError(t, err)
++	rep, err := statute.ParseReply(conn)
++	require.NoError(t, err)
++	require.Equal(t, statute.RepSuccess, rep.Response)
++
++	_, err = conn.Write([]byte("hello"))
++	require.NoError(t, err)
++	require.NoError(t, conn.(*net.TCPConn).CloseWrite())
++
++	// The proxy gives up on the silent target and closes the client connection.
++	conn.SetReadDeadline(time.Now().Add(3 * time.Second)) // nolint: errcheck
++	_, err = io.Copy(io.Discard, conn)
++	var netErr net.Error
++	require.False(t, errors.As(err, &netErr) && netErr.Timeout(), "the session was still open after 3 s")
++}
+diff --git a/third_party/go-socks5/statute/addr.go b/third_party/go-socks5/statute/addr.go
+new file mode 100644
+index 0000000..776299d
+--- /dev/null
++++ b/third_party/go-socks5/statute/addr.go
+@@ -0,0 +1,61 @@
++package statute
++
++import (
++	"fmt"
++	"net"
++	"strconv"
++)
++
++// AddrSpec is used to return the target AddrSpec
++// which may be specified as IPv4, IPv6, or a FQDN
++type AddrSpec struct {
++	FQDN string
++	IP   net.IP
++	Port int
++	// private stuff set when Request parsed
++	AddrType byte
++}
++
++// String returns a string suitable to dial; prefer returning IP-based
++// address, fallback to FQDN
++func (sf *AddrSpec) String() string {
++	if len(sf.IP) != 0 {
++		return net.JoinHostPort(sf.IP.String(), strconv.Itoa(sf.Port))
++	}
++	return net.JoinHostPort(sf.FQDN, strconv.Itoa(sf.Port))
++}
++
++// Address returns a string which may be specified
++// if IPv4/IPv6 will return < ip:port >
++// if FQDN will return < domain ip:port >
++// Note: do not used to dial, Please use String
++func (sf AddrSpec) Address() string {
++	if sf.FQDN != "" {
++		return fmt.Sprintf("%s (%s):%d", sf.FQDN, sf.IP, sf.Port)
++	}
++	return fmt.Sprintf("%s:%d", sf.IP, sf.Port)
++}
++
++// ParseAddrSpec parse addr(host:port) to the AddrSpec address
++func ParseAddrSpec(addr string) (as AddrSpec, err error) {
++	var host, port string
++
++	host, port, err = net.SplitHostPort(addr)
++	if err != nil {
++		return
++	}
++	as.Port, err = strconv.Atoi(port)
++	if err != nil {
++		return
++	}
++
++	ip := net.ParseIP(host)
++	if ip4 := ip.To4(); ip4 != nil {
++		as.AddrType, as.IP = ATYPIPv4, ip
++	} else if ip6 := ip.To16(); ip6 != nil {
++		as.AddrType, as.IP = ATYPIPv6, ip
++	} else {
++		as.AddrType, as.FQDN = ATYPDomain, host
++	}
++	return
++}
+diff --git a/third_party/go-socks5/statute/addr_test.go b/third_party/go-socks5/statute/addr_test.go
+new file mode 100644
+index 0000000..ac371e1
+--- /dev/null
++++ b/third_party/go-socks5/statute/addr_test.go
+@@ -0,0 +1,96 @@
++package statute
++
++import (
++	"net"
++	"reflect"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func TestAddrSpecAddr(t *testing.T) {
++	addr1 := AddrSpec{
++		IP:   net.IPv4(127, 0, 0, 1),
++		Port: 8080,
++	}
++	assert.Equal(t, "127.0.0.1:8080", addr1.String())
++	assert.Equal(t, "127.0.0.1:8080", addr1.Address())
++
++	addr2 := AddrSpec{
++		FQDN: "localhost",
++		IP:   net.IPv4(127, 0, 0, 1),
++		Port: 8080,
++	}
++	assert.Equal(t, "127.0.0.1:8080", addr2.String())
++	assert.Equal(t, "localhost (127.0.0.1):8080", addr2.Address())
++
++	addr3 := AddrSpec{
++		FQDN: "localhost",
++		Port: 8080,
++	}
++	assert.Equal(t, "localhost:8080", addr3.String())
++}
++
++func TestParseAddrSpec(t *testing.T) {
++	tests := []struct {
++		name    string
++		addr    string
++		wantA   AddrSpec
++		wantErr bool
++	}{
++		{
++			"IPv4",
++			"127.0.0.1:8080",
++			AddrSpec{
++				IP:       net.IPv4(127, 0, 0, 1),
++				Port:     8080,
++				AddrType: ATYPIPv4,
++			},
++			false,
++		},
++		{
++			"IPv6",
++			"[::1]:8080",
++			AddrSpec{
++				IP:       net.IPv6loopback,
++				Port:     8080,
++				AddrType: ATYPIPv6,
++			},
++			false,
++		},
++		{
++			"FQDN",
++			"localhost:8080",
++			AddrSpec{
++				FQDN:     "localhost",
++				Port:     8080,
++				AddrType: ATYPDomain,
++			},
++			false,
++		},
++		{
++			"invalid address,miss port",
++			"localhost",
++			AddrSpec{},
++			true,
++		},
++		{
++			"invalid port",
++			"localhost:abc",
++			AddrSpec{},
++			true,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			gotA, err := ParseAddrSpec(tt.addr)
++			if (err != nil) != tt.wantErr {
++				t.Errorf("ParseAddrSpec() error = %v, wantErr %v", err, tt.wantErr)
++				return
++			}
++			if !reflect.DeepEqual(gotA, tt.wantA) {
++				t.Errorf("ParseAddrSpec() gotA = %v, want %v", gotA, tt.wantA)
++			}
++		})
++	}
++}
+diff --git a/third_party/go-socks5/statute/auth.go b/third_party/go-socks5/statute/auth.go
+new file mode 100644
+index 0000000..51a8ba4
+--- /dev/null
++++ b/third_party/go-socks5/statute/auth.go
+@@ -0,0 +1,108 @@
++package statute
++
++import (
++	"fmt"
++	"io"
++)
++
++// auth error defined
++var (
++	ErrUserAuthFailed  = fmt.Errorf("user authentication failed")
++	ErrNoSupportedAuth = fmt.Errorf("no supported authentication mechanism")
++)
++
++// UserPassRequest is the negotiation user's password request packet
++// The SOCKS handshake user's password request is formed as follows:
++//
++//	+--------------+------+----------+------+----------+
++//	| USERPASS_VER | ULEN |   USER   | PLEN |   PASS   |
++//	+--------------+------+----------+------+----------+
++//	|      1      |   1  | Variable |   1  | Variable |
++//	+--------------+------+----------+------+----------+
++type UserPassRequest struct {
++	Ver  byte
++	Ulen byte
++	Plen byte
++	User []byte // 1-255 bytes
++	Pass []byte // 1-255 bytes
++}
++
++// NewUserPassRequest new user's password request packet with ver,user, pass
++func NewUserPassRequest(ver byte, user, pass []byte) UserPassRequest {
++	return UserPassRequest{
++		ver,
++		byte(len(user)),
++		byte(len(pass)),
++		user,
++		pass,
++	}
++}
++
++// ParseUserPassRequest parse user's password request.
++//
++//nolint:nakedret
++func ParseUserPassRequest(r io.Reader) (nup UserPassRequest, err error) {
++	tmp := []byte{0, 0}
++
++	// Get the version and username length
++	if _, err = io.ReadAtLeast(r, tmp, 2); err != nil {
++		return
++	}
++	nup.Ver, nup.Ulen = tmp[0], tmp[1]
++
++	// Ensure the UserPass version
++	if nup.Ver != UserPassAuthVersion {
++		err = fmt.Errorf("unsupported auth version: %v", nup.Ver)
++		return
++	}
++
++	// Get the user name
++	nup.User = make([]byte, nup.Ulen)
++	if _, err = io.ReadAtLeast(r, nup.User, int(nup.Ulen)); err != nil {
++		return
++	}
++
++	// Get the password length
++	if _, err = r.Read(tmp[:1]); err != nil {
++		return
++	}
++	nup.Plen = tmp[0]
++
++	// Get the password
++	nup.Pass = make([]byte, nup.Plen)
++	_, err = io.ReadAtLeast(r, nup.Pass, int(nup.Plen))
++	return nup, err
++}
++
++// Bytes to bytes
++func (sf UserPassRequest) Bytes() []byte {
++	b := make([]byte, 0, 3+sf.Ulen+sf.Plen)
++	b = append(b, sf.Ver, sf.Ulen)
++	b = append(b, sf.User...)
++	b = append(b, sf.Plen)
++	b = append(b, sf.Pass...)
++	return b
++}
++
++// UserPassReply is the negotiation user's password reply packet
++// The SOCKS handshake user's password response is formed as follows:
++//
++//	+-----+--------+
++//	| VER | status |
++//	+-----+--------+
++//	|  1  |     1  |
++//	+-----+--------+
++type UserPassReply struct {
++	Ver    byte
++	Status byte
++}
++
++// ParseUserPassReply parse user's password reply packet.
++func ParseUserPassReply(r io.Reader) (upr UserPassReply, err error) {
++	bb := []byte{0, 0}
++	if _, err = io.ReadFull(r, bb); err != nil {
++		return
++	}
++	upr.Ver, upr.Status = bb[0], bb[1]
++	return
++}
+diff --git a/third_party/go-socks5/statute/auth_test.go b/third_party/go-socks5/statute/auth_test.go
+new file mode 100644
+index 0000000..51e17ec
+--- /dev/null
++++ b/third_party/go-socks5/statute/auth_test.go
+@@ -0,0 +1,28 @@
++package statute
++
++import (
++	"bytes"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestUserPassRequest(t *testing.T) {
++	want := []byte{UserPassAuthVersion, 4, 'u', 's', 'e', 'r', 8, 'p', 'a', 's', 's', 'w', 'o', 'r', 'd'}
++
++	userpass := NewUserPassRequest(UserPassAuthVersion, []byte("user"), []byte("password"))
++	assert.Equal(t, want, userpass.Bytes())
++
++	upr, err := ParseUserPassRequest(bytes.NewReader(want))
++	require.NoError(t, err)
++	assert.Equal(t, userpass, upr)
++}
++
++func TestUserPassReply(t *testing.T) {
++	reader := bytes.NewReader([]byte{UserPassAuthVersion, AuthSuccess})
++
++	upr, err := ParseUserPassReply(reader)
++	require.NoError(t, err)
++	assert.Equal(t, UserPassReply{UserPassAuthVersion, AuthSuccess}, upr)
++}
+diff --git a/third_party/go-socks5/statute/datagram.go b/third_party/go-socks5/statute/datagram.go
+new file mode 100644
+index 0000000..3477d85
+--- /dev/null
++++ b/third_party/go-socks5/statute/datagram.go
+@@ -0,0 +1,130 @@
++package statute
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"math"
++	"net"
++)
++
++// Datagram udp packet
++// The SOCKS UDP request/response is formed as follows:
++// +-----+------+-------+----------+----------+----------+
++// | RSV | FRAG |  ATYP | DST.ADDR | DST.PORT |   DATA   |
++// +-----+------+-------+----------+----------+----------+
++// |  2  |  1   | X'00' | Variable |     2    | Variable |
++// +-----+------+-------+----------+----------+----------+
++type Datagram struct {
++	RSV     uint16
++	Frag    byte
++	DstAddr AddrSpec
++	Data    []byte
++}
++
++// NewDatagram new packet with dest addr and data
++func NewDatagram(destAddr string, data []byte) (p Datagram, err error) {
++	p.DstAddr, err = ParseAddrSpec(destAddr)
++	if err != nil {
++		return
++	}
++	if p.DstAddr.AddrType == ATYPDomain && len(p.DstAddr.FQDN) > math.MaxUint8 {
++		err = errors.New("destination host name too long")
++		return
++	}
++	p.RSV, p.Frag, p.Data = 0, 0, data
++	return
++}
++
++// ParseDatagram parse to datagram from bytes
++//
++//nolint:nakedret
++func ParseDatagram(b []byte) (da Datagram, err error) {
++	if len(b) < 5 { // enough data to read the address type and domain length
++		err = errors.New("datagram too short")
++		return
++	}
++	// ignore RSV
++	// get FRAG and Address  type
++	da.RSV, da.Frag, da.DstAddr.AddrType = 0, b[2], b[3]
++
++	headLen := 4
++	switch da.DstAddr.AddrType {
++	case ATYPIPv4:
++		headLen += net.IPv4len + 2
++		if len(b) < headLen {
++			err = errors.New("datagram too short")
++			return
++		}
++		da.DstAddr.IP = net.IPv4(b[4], b[5], b[6], b[7])
++		da.DstAddr.Port = int(binary.BigEndian.Uint16((b[headLen-2:])))
++	case ATYPIPv6:
++		headLen += net.IPv6len + 2
++		if len(b) < headLen {
++			err = errors.New("datagram too short")
++			return
++		}
++
++		da.DstAddr.IP = b[4 : 4+net.IPv6len]
++		da.DstAddr.Port = int(binary.BigEndian.Uint16(b[headLen-2:]))
++	case ATYPDomain:
++		addrLen := int(b[4])
++		headLen += 1 + addrLen + 2
++		if len(b) < headLen {
++			err = errors.New("datagram too short")
++			return
++		}
++		da.DstAddr.FQDN = string(b[5 : 5+addrLen])
++		da.DstAddr.Port = int(binary.BigEndian.Uint16(b[5+addrLen:]))
++	default:
++		err = ErrUnrecognizedAddrType
++		return
++	}
++	da.Data = b[headLen:]
++	return da, nil
++}
++
++// Header returns s slice of datagram header except data
++func (sf *Datagram) Header() []byte {
++	return sf.values(false)
++}
++
++// Bytes datagram to bytes
++func (sf *Datagram) Bytes() []byte {
++	return sf.values(true)
++}
++
++func (sf *Datagram) values(hasData bool) (bs []byte) {
++	var addr []byte
++
++	length := 6
++	switch sf.DstAddr.AddrType {
++	case ATYPIPv4:
++		length += net.IPv4len
++		addr = sf.DstAddr.IP.To4()
++	case ATYPIPv6:
++		length += net.IPv6len
++		addr = sf.DstAddr.IP.To16()
++	case ATYPDomain:
++		length += 1 + len(sf.DstAddr.FQDN)
++		addr = []byte(sf.DstAddr.FQDN)
++	default:
++		panic(fmt.Sprintf("invalid address type: %d", sf.DstAddr.AddrType))
++	}
++	if hasData {
++		bs = make([]byte, 0, length+len(sf.Data))
++	} else {
++		bs = make([]byte, 0, length)
++	}
++
++	bs = append(bs, byte(sf.RSV<<8), byte(sf.RSV), sf.Frag, sf.DstAddr.AddrType)
++	if sf.DstAddr.AddrType == ATYPDomain {
++		bs = append(bs, byte(len(sf.DstAddr.FQDN)))
++	}
++	bs = append(bs, addr...)
++	bs = append(bs, byte(sf.DstAddr.Port>>8), byte(sf.DstAddr.Port))
++	if hasData {
++		bs = append(bs, sf.Data...)
++	}
++	return bs
++}
+diff --git a/third_party/go-socks5/statute/datagram_test.go b/third_party/go-socks5/statute/datagram_test.go
+new file mode 100644
+index 0000000..4092b45
+--- /dev/null
++++ b/third_party/go-socks5/statute/datagram_test.go
+@@ -0,0 +1,163 @@
++package statute
++
++import (
++	"fmt"
++	"net"
++	"reflect"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestDatagram(t *testing.T) {
++	_, err := NewDatagram("localhost", nil)
++	require.Error(t, err)
++
++	_, err = NewDatagram("localhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhost"+
++		"localhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhost"+
++		"localhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhostlocalhost:8080", nil)
++	require.Error(t, err)
++
++	datagram, err := NewDatagram("localhost:8080", []byte{1, 2, 3})
++	require.NoError(t, err)
++	require.Equal(t, Datagram{
++		0, 0, AddrSpec{
++			FQDN:     "localhost",
++			Port:     8080,
++			AddrType: ATYPDomain,
++		},
++		[]byte{1, 2, 3},
++	}, datagram)
++	require.Equal(t, []byte{0, 0, 0, ATYPDomain, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x1f, 0x90}, datagram.Header())
++	require.Equal(t, []byte{0, 0, 0, ATYPDomain, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x1f, 0x90, 1, 2, 3}, datagram.Bytes())
++
++	datagram, err = NewDatagram("127.0.0.1:8080", []byte{1, 2, 3})
++	require.NoError(t, err)
++	require.Equal(t, Datagram{
++		0, 0, AddrSpec{
++			IP:       net.IPv4(127, 0, 0, 1),
++			Port:     8080,
++			AddrType: ATYPIPv4,
++		},
++		[]byte{1, 2, 3},
++	}, datagram)
++	require.Equal(t, []byte{0, 0, 0, ATYPIPv4, 127, 0, 0, 1, 0x1f, 0x90}, datagram.Header())
++	require.Equal(t, []byte{0, 0, 0, ATYPIPv4, 127, 0, 0, 1, 0x1f, 0x90, 1, 2, 3}, datagram.Bytes())
++	datagram, err = NewDatagram("[::1]:8080", []byte{1, 2, 3})
++	require.NoError(t, err)
++	require.Equal(t, Datagram{
++		0, 0, AddrSpec{
++			IP:       net.IPv6loopback,
++			Port:     8080,
++			AddrType: ATYPIPv6,
++		},
++		[]byte{1, 2, 3},
++	}, datagram)
++	require.Equal(t, []byte{0, 0, 0, ATYPIPv6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x1f, 0x90}, datagram.Header())
++	require.Equal(t, []byte{0, 0, 0, ATYPIPv6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x1f, 0x90, 1, 2, 3}, datagram.Bytes())
++}
++
++func TestParseDatagram(t *testing.T) {
++	tests := []struct {
++		name    string
++		input   []byte
++		wantDa  Datagram
++		wantErr bool
++	}{
++		{
++			"IPv4",
++			[]byte{0, 0, 0, ATYPIPv4, 127, 0, 0, 1, 0x1f, 0x90, 1, 2, 3},
++			Datagram{
++				0, 0, AddrSpec{
++					IP:       net.IPv4(127, 0, 0, 1),
++					Port:     8080,
++					AddrType: ATYPIPv4,
++				},
++				[]byte{1, 2, 3},
++			},
++			false,
++		},
++		{
++			"IPv6",
++			[]byte{0, 0, 0, ATYPIPv6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x1f, 0x90, 1, 2, 3},
++			Datagram{
++				0, 0, AddrSpec{
++					IP:       net.IPv6loopback,
++					Port:     8080,
++					AddrType: ATYPIPv6,
++				},
++				[]byte{1, 2, 3},
++			},
++			false,
++		},
++		{
++			"FQDN",
++			[]byte{0, 0, 0, ATYPDomain, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x1f, 0x90, 1, 2, 3},
++			Datagram{
++				0, 0, AddrSpec{
++					FQDN:     "localhost",
++					Port:     8080,
++					AddrType: ATYPDomain,
++				},
++				[]byte{1, 2, 3},
++			},
++			false,
++		},
++		{
++			"invalid address type",
++			[]byte{0, 0, 0, 0x02, 127, 0, 0, 1, 0x1f, 0x90},
++			Datagram{},
++			true,
++		},
++		{
++			"less min length",
++			[]byte{0, 0, 0, ATYPIPv4, 127, 0, 0, 1, 0x1f},
++			Datagram{},
++			true,
++		},
++		{
++			"less domain length",
++			[]byte{0, 0, 0, ATYPDomain, 10, 127, 0, 0, 1, 0x1f, 0x09},
++			Datagram{},
++			true,
++		},
++		{
++			"less ipv6 length",
++			[]byte{0, 0, 0, ATYPIPv6, 127, 0, 0, 1, 0x1f, 0x09},
++			Datagram{},
++			true,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			gotDa, err := ParseDatagram(tt.input)
++			if (err != nil) != tt.wantErr {
++				t.Errorf("ParseDatagram() error = %v, wantErr %v", err, tt.wantErr)
++				return
++			}
++			if err == nil && !reflect.DeepEqual(gotDa, tt.wantDa) {
++				t.Errorf("ParseDatagram() gotDa = %v, want %v", gotDa, tt.wantDa)
++			}
++		})
++	}
++}
++
++func TestParseDatagramRoundTripShortPayload(t *testing.T) {
++	for _, addr := range []string{"127.0.0.1:8080", "[::1]:8080", "a:8080", "localhost:8080"} {
++		for _, data := range [][]byte{{}, {1}, {1, 2}} {
++			t.Run(fmt.Sprintf("%s/%d", addr, len(data)), func(t *testing.T) {
++				packet, err := NewDatagram(addr, data)
++				require.NoError(t, err)
++				wire := packet.Bytes()
++				parsed, err := ParseDatagram(wire)
++				require.NoError(t, err)
++				require.Equal(t, packet.DstAddr, parsed.DstAddr)
++				require.Equal(t, data, parsed.Data)
++				for n := 0; n < len(packet.Header()); n++ {
++					_, err := ParseDatagram(wire[:n])
++					require.Error(t, err, "truncated header length %d", n)
++				}
++			})
++		}
++	}
++}
+diff --git a/third_party/go-socks5/statute/message.go b/third_party/go-socks5/statute/message.go
+new file mode 100644
+index 0000000..1540eb4
+--- /dev/null
++++ b/third_party/go-socks5/statute/message.go
+@@ -0,0 +1,199 @@
++package statute
++
++import (
++	"encoding/binary"
++	"fmt"
++	"io"
++	"net"
++)
++
++// Request represents the SOCKS5 request, it contains everything that is not payload
++// The SOCKS5 request is formed as follows:
++//
++// +-----+-----+-------+------+----------+----------+
++// | VER | CMD |  RSV  | ATYP | DST.ADDR | DST.PORT |
++// +-----+-----+-------+------+----------+----------+
++// |  1  |  1  | X'00' |  1   | Variable |    2     |
++// +-----+-----+-------+------+----------+----------+
++type Request struct {
++	// Version of socks protocol for message
++	Version byte
++	// Socks Command "connect","bind","associate"
++	Command byte
++	// Reserved byte
++	Reserved byte
++	// DstAddr in socks message
++	DstAddr AddrSpec
++}
++
++// ParseRequest to request from io.Reader
++func ParseRequest(r io.Reader) (req Request, err error) {
++	// Read the version and command
++	tmp := []byte{0, 0}
++	if _, err = io.ReadFull(r, tmp); err != nil {
++		return req, fmt.Errorf("failed to get request version and command, %v", err)
++	}
++	req.Version, req.Command = tmp[0], tmp[1]
++	if req.Version != VersionSocks5 {
++		return req, fmt.Errorf("unrecognized SOCKS version[%d]", req.Version)
++	}
++
++	// Read reserved and address type
++	if _, err = io.ReadFull(r, tmp); err != nil {
++		return req, fmt.Errorf("failed to get request RSV and address type, %v", err)
++	}
++	req.Reserved, req.DstAddr.AddrType = tmp[0], tmp[1]
++
++	switch req.DstAddr.AddrType {
++	case ATYPIPv4:
++		addr := make([]byte, net.IPv4len+2)
++		if _, err = io.ReadFull(r, addr); err != nil {
++			return req, fmt.Errorf("failed to get request, %v", err)
++		}
++		req.DstAddr.IP = net.IPv4(addr[0], addr[1], addr[2], addr[3])
++		req.DstAddr.Port = int(binary.BigEndian.Uint16(addr[net.IPv4len:]))
++	case ATYPIPv6:
++		addr := make([]byte, net.IPv6len+2)
++		if _, err = io.ReadFull(r, addr); err != nil {
++			return req, fmt.Errorf("failed to get request, %v", err)
++		}
++		req.DstAddr.IP = addr[:net.IPv6len]
++		req.DstAddr.Port = int(binary.BigEndian.Uint16(addr[net.IPv6len:]))
++	case ATYPDomain:
++		if _, err = io.ReadFull(r, tmp[:1]); err != nil {
++			return req, fmt.Errorf("failed to get request, %v", err)
++		}
++		domainLen := int(tmp[0])
++		addr := make([]byte, domainLen+2)
++		if _, err = io.ReadFull(r, addr); err != nil {
++			return req, fmt.Errorf("failed to get request, %v", err)
++		}
++		req.DstAddr.FQDN = string(addr[:domainLen])
++		req.DstAddr.Port = int(binary.BigEndian.Uint16(addr[domainLen:]))
++	default:
++		return req, ErrUnrecognizedAddrType
++	}
++	return req, nil
++}
++
++// Bytes returns a slice of request
++func (h Request) Bytes() (b []byte) {
++	var addr []byte
++
++	length := 6
++	switch h.DstAddr.AddrType {
++	case ATYPIPv4:
++		length += net.IPv4len
++		addr = h.DstAddr.IP.To4()
++	case ATYPIPv6:
++		length += net.IPv6len
++		addr = h.DstAddr.IP.To16()
++	default: // ATYPDomain
++		length += 1 + len(h.DstAddr.FQDN)
++		addr = []byte(h.DstAddr.FQDN)
++	}
++
++	b = make([]byte, 0, length)
++	b = append(b, h.Version, h.Command, h.Reserved, h.DstAddr.AddrType)
++	if h.DstAddr.AddrType == ATYPDomain {
++		b = append(b, byte(len(h.DstAddr.FQDN)))
++	}
++	b = append(b, addr...)
++	b = append(b, byte(h.DstAddr.Port>>8), byte(h.DstAddr.Port))
++	return b
++}
++
++// Reply represents the SOCKS5 reply, it contains everything that is not payload
++// The SOCKS5 reply is formed as follows:
++//
++//	+-----+-----+-------+------+----------+-----------+
++//	| VER | REP |  RSV  | ATYP | BND.ADDR | BND].PORT |
++//	+-----+-----+-------+------+----------+-----------+
++//	|  1  |  1  | X'00' |  1   | Variable |    2      |
++//	+-----+-----+-------+------+----------+-----------+
++type Reply struct {
++	// Version of socks protocol for message
++	Version byte
++	// Socks Response status"
++	Response byte
++	// Reserved byte
++	Reserved byte
++	// Bind Address in socks message
++	BndAddr AddrSpec
++}
++
++// Bytes returns a slice of request
++func (sf Reply) Bytes() (b []byte) {
++	var addr []byte
++
++	length := 6
++	switch sf.BndAddr.AddrType {
++	case ATYPIPv4:
++		length += net.IPv4len
++		addr = sf.BndAddr.IP.To4()
++	case ATYPIPv6:
++		length += net.IPv6len
++		addr = sf.BndAddr.IP.To16()
++	default: // ATYPDomain
++		length += 1 + len(sf.BndAddr.FQDN)
++		addr = []byte(sf.BndAddr.FQDN)
++	}
++
++	b = make([]byte, 0, length)
++	b = append(b, sf.Version, sf.Response, sf.Reserved, sf.BndAddr.AddrType)
++	if sf.BndAddr.AddrType == ATYPDomain {
++		b = append(b, byte(len(sf.BndAddr.FQDN)))
++	}
++	b = append(b, addr...)
++	b = append(b, byte(sf.BndAddr.Port>>8), byte(sf.BndAddr.Port))
++	return b
++}
++
++// ParseReply parse to reply from io.Reader
++func ParseReply(r io.Reader) (rep Reply, err error) {
++	// Read the version and command
++	tmp := []byte{0, 0}
++	if _, err = io.ReadFull(r, tmp); err != nil {
++		return rep, fmt.Errorf("failed to get reply version and command, %v", err)
++	}
++	rep.Version, rep.Response = tmp[0], tmp[1]
++	if rep.Version != VersionSocks5 {
++		return rep, fmt.Errorf("unrecognized SOCKS version[%d]", rep.Version)
++	}
++	// Read reserved and address type
++	if _, err = io.ReadFull(r, tmp); err != nil {
++		return rep, fmt.Errorf("failed to get reply RSV and address type, %v", err)
++	}
++	rep.Reserved, rep.BndAddr.AddrType = tmp[0], tmp[1]
++
++	switch rep.BndAddr.AddrType {
++	case ATYPDomain:
++		if _, err = io.ReadFull(r, tmp[:1]); err != nil {
++			return rep, fmt.Errorf("failed to get reply, %v", err)
++		}
++		domainLen := int(tmp[0])
++		addr := make([]byte, domainLen+2)
++		if _, err = io.ReadFull(r, addr); err != nil {
++			return rep, fmt.Errorf("failed to get reply, %v", err)
++		}
++		rep.BndAddr.FQDN = string(addr[:domainLen])
++		rep.BndAddr.Port = int(binary.BigEndian.Uint16(addr[domainLen:]))
++	case ATYPIPv4:
++		addr := make([]byte, net.IPv4len+2)
++		if _, err = io.ReadFull(r, addr); err != nil {
++			return rep, fmt.Errorf("failed to get reply, %v", err)
++		}
++		rep.BndAddr.IP = net.IPv4(addr[0], addr[1], addr[2], addr[3])
++		rep.BndAddr.Port = int(binary.BigEndian.Uint16(addr[net.IPv4len:]))
++	case ATYPIPv6:
++		addr := make([]byte, net.IPv6len+2)
++		if _, err = io.ReadFull(r, addr); err != nil {
++			return rep, fmt.Errorf("failed to get reply, %v", err)
++		}
++		rep.BndAddr.IP = addr[:net.IPv6len]
++		rep.BndAddr.Port = int(binary.BigEndian.Uint16(addr[net.IPv6len:]))
++	default:
++		return rep, ErrUnrecognizedAddrType
++	}
++	return rep, nil
++}
+diff --git a/third_party/go-socks5/statute/message_test.go b/third_party/go-socks5/statute/message_test.go
+new file mode 100644
+index 0000000..359e256
+--- /dev/null
++++ b/third_party/go-socks5/statute/message_test.go
+@@ -0,0 +1,201 @@
++package statute
++
++import (
++	"bytes"
++	"io"
++	"net"
++	"reflect"
++	"testing"
++)
++
++func TestParseRequest(t *testing.T) {
++	tests := []struct {
++		name    string
++		reader  io.Reader
++		want    Request
++		wantErr bool
++	}{
++		{
++			"SOCKS5 IPV4",
++			bytes.NewReader([]byte{VersionSocks5, CommandConnect, 0, ATYPIPv4, 127, 0, 0, 1, 0x1f, 0x90}),
++			Request{
++				VersionSocks5, CommandConnect, 0,
++				AddrSpec{IP: net.IPv4(127, 0, 0, 1), Port: 8080, AddrType: ATYPIPv4},
++			},
++			false,
++		},
++		{
++			"SOCKS5 IPV6",
++			bytes.NewReader([]byte{VersionSocks5, CommandConnect, 0, ATYPIPv6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1f, 0x90}),
++			Request{
++				VersionSocks5, CommandConnect, 0,
++				AddrSpec{IP: net.IPv6zero, Port: 8080, AddrType: ATYPIPv6},
++			},
++			false,
++		},
++		{
++			"SOCKS5 FQDN",
++			bytes.NewReader([]byte{VersionSocks5, CommandConnect, 0, ATYPDomain, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x1f, 0x90}),
++			Request{
++				VersionSocks5, CommandConnect, 0,
++				AddrSpec{FQDN: "localhost", Port: 8080, AddrType: ATYPDomain},
++			},
++			false,
++		},
++		{
++			"SOCKS5 invalid address type",
++			bytes.NewReader([]byte{VersionSocks5, CommandConnect, 0, 0x02, 0, 0, 0, 0, 0, 0}),
++			Request{
++				Version: VersionSocks5,
++				Command: CommandConnect,
++				DstAddr: AddrSpec{
++					AddrType: 0x02,
++				},
++			},
++			true,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			gotHd, err := ParseRequest(tt.reader)
++			if (err != nil) != tt.wantErr {
++				t.Errorf("ParseRequest() error = %v, wantErr %v", err, tt.wantErr)
++				return
++			}
++
++			if !reflect.DeepEqual(gotHd, tt.want) {
++				t.Errorf("ParseRequest() gotHd = %+v, want %+v", gotHd, tt.want)
++			}
++		})
++	}
++}
++
++func TestRequest_Bytes(t *testing.T) {
++	tests := []struct {
++		name    string
++		request Request
++		wantB   []byte
++	}{
++		{
++			"SOCKS5 IPV4",
++			Request{
++				VersionSocks5, CommandConnect, 0,
++				AddrSpec{IP: net.IPv4(127, 0, 0, 1), Port: 8080, AddrType: ATYPIPv4},
++			},
++			[]byte{VersionSocks5, CommandConnect, 0, ATYPIPv4, 127, 0, 0, 1, 0x1f, 0x90},
++		},
++		{
++			"SOCKS5 IPV6",
++			Request{
++				VersionSocks5, CommandConnect, 0,
++				AddrSpec{IP: net.IPv6zero, Port: 8080, AddrType: ATYPIPv6},
++			},
++			[]byte{VersionSocks5, CommandConnect, 0, ATYPIPv6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1f, 0x90},
++		},
++		{
++			"SOCKS5 FQDN",
++			Request{
++				VersionSocks5, CommandConnect, 0,
++				AddrSpec{FQDN: "localhost", Port: 8080, AddrType: ATYPDomain},
++			},
++			[]byte{VersionSocks5, CommandConnect, 0, ATYPDomain, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x1f, 0x90},
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			if gotB := tt.request.Bytes(); !reflect.DeepEqual(gotB, tt.wantB) {
++				t.Errorf("Bytes() = %v, want %v", gotB, tt.wantB)
++			}
++		})
++	}
++}
++
++func TestParseReply(t *testing.T) {
++	tests := []struct {
++		name    string
++		reader  io.Reader
++		want    Reply
++		wantErr bool
++	}{
++		{
++			"SOCKS5 IPV4",
++			bytes.NewReader([]byte{VersionSocks5, RepSuccess, 0, ATYPIPv4, 127, 0, 0, 1, 0x1f, 0x90}),
++			Reply{
++				VersionSocks5, RepSuccess, 0,
++				AddrSpec{IP: net.IPv4(127, 0, 0, 1), Port: 8080, AddrType: ATYPIPv4},
++			},
++			false,
++		},
++		{
++			"SOCKS5 IPV6",
++			bytes.NewReader([]byte{VersionSocks5, RepSuccess, 0, ATYPIPv6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1f, 0x90}),
++			Reply{
++				VersionSocks5, RepSuccess, 0,
++				AddrSpec{IP: net.IPv6zero, Port: 8080, AddrType: ATYPIPv6},
++			},
++			false,
++		},
++		{
++			"SOCKS5 FQDN",
++			bytes.NewReader([]byte{VersionSocks5, RepSuccess, 0, ATYPDomain, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x1f, 0x90}),
++			Reply{
++				VersionSocks5, RepSuccess, 0,
++				AddrSpec{FQDN: "localhost", Port: 8080, AddrType: ATYPDomain},
++			},
++			false,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got, err := ParseReply(tt.reader)
++			if (err != nil) != tt.wantErr {
++				t.Errorf("ParseReply() error = %v, wantErr %v", err, tt.wantErr)
++				return
++			}
++
++			if !reflect.DeepEqual(got, tt.want) {
++				t.Errorf("ParseReply() got = %+v, want %+v", got, tt.want)
++			}
++		})
++	}
++}
++
++func TestReply_Bytes(t *testing.T) {
++	tests := []struct {
++		name  string
++		reply Reply
++		wantB []byte
++	}{
++		{
++			"SOCKS5 IPV4",
++			Reply{
++				VersionSocks5, CommandConnect, 0,
++				AddrSpec{IP: net.IPv4(127, 0, 0, 1), Port: 8080, AddrType: ATYPIPv4},
++			},
++			[]byte{VersionSocks5, CommandConnect, 0, ATYPIPv4, 127, 0, 0, 1, 0x1f, 0x90},
++		},
++		{
++			"SOCKS5 IPV6",
++			Reply{
++				VersionSocks5, CommandConnect, 0,
++				AddrSpec{IP: net.IPv6zero, Port: 8080, AddrType: ATYPIPv6},
++			},
++			[]byte{VersionSocks5, CommandConnect, 0, ATYPIPv6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1f, 0x90},
++		},
++		{
++			"SOCKS5 FQDN",
++			Reply{
++				VersionSocks5, CommandConnect, 0,
++				AddrSpec{FQDN: "localhost", Port: 8080, AddrType: ATYPDomain},
++			},
++			[]byte{VersionSocks5, CommandConnect, 0, ATYPDomain, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x1f, 0x90},
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			if gotB := tt.reply.Bytes(); !reflect.DeepEqual(gotB, tt.wantB) {
++				t.Errorf("Bytes() = %v, want %v", gotB, tt.wantB)
++			}
++		})
++	}
++}
+diff --git a/third_party/go-socks5/statute/method.go b/third_party/go-socks5/statute/method.go
+new file mode 100644
+index 0000000..b1b573d
+--- /dev/null
++++ b/third_party/go-socks5/statute/method.go
+@@ -0,0 +1,78 @@
++package statute
++
++import (
++	"io"
++)
++
++// MethodRequest is the negotiation method request packet
++// The SOCKS handshake method request is formed as follows:
++//
++// +-----+----------+---------------+
++// | VER | NMETHODS |    METHODS    |
++// +-----+----------+---------------+
++// |  1  |     1    | X'00' - X'FF' |
++// +-----+----------+---------------+
++type MethodRequest struct {
++	Ver      byte
++	NMethods byte
++	Methods  []byte // 1-255 bytes
++}
++
++// NewMethodRequest new negotiation method request
++func NewMethodRequest(ver byte, medthods []byte) MethodRequest {
++	return MethodRequest{
++		ver,
++		byte(len(medthods)),
++		medthods,
++	}
++}
++
++// ParseMethodRequest parse method request.
++func ParseMethodRequest(r io.Reader) (mr MethodRequest, err error) {
++	// Read the version byte
++	tmp := []byte{0}
++	if _, err = r.Read(tmp); err != nil {
++		return
++	}
++	mr.Ver = tmp[0]
++
++	// Read number method
++	if _, err = r.Read(tmp); err != nil {
++		return
++	}
++	mr.NMethods, mr.Methods = tmp[0], make([]byte, tmp[0])
++	// read methods
++	_, err = io.ReadAtLeast(r, mr.Methods, int(mr.NMethods))
++	return
++}
++
++// Bytes method request to bytes
++func (sf MethodRequest) Bytes() []byte {
++	b := make([]byte, 0, 2+sf.NMethods)
++	b = append(b, sf.Ver, sf.NMethods)
++	b = append(b, sf.Methods...)
++	return b
++}
++
++// MethodReply is the negotiation method reply packet
++// The SOCKS handshake method response is formed as follows:
++//
++//	+-----+--------+
++//	| VER | METHOD |
++//	+-----+--------+
++//	|  1  |     1  |
++//	+-----+--------+
++type MethodReply struct {
++	Ver    byte
++	Method byte
++}
++
++// ParseMethodReply parse method reply.
++func ParseMethodReply(r io.Reader) (n MethodReply, err error) {
++	bb := []byte{0, 0}
++	if _, err = io.ReadFull(r, bb); err != nil {
++		return
++	}
++	n.Ver, n.Method = bb[0], bb[1]
++	return
++}
+diff --git a/third_party/go-socks5/statute/method_test.go b/third_party/go-socks5/statute/method_test.go
+new file mode 100644
+index 0000000..62be8f8
+--- /dev/null
++++ b/third_party/go-socks5/statute/method_test.go
+@@ -0,0 +1,25 @@
++package statute
++
++import (
++	"bytes"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestMethodRequest(t *testing.T) {
++	mr := NewMethodRequest(VersionSocks5, []byte{MethodNoAuth, MethodUserPassAuth})
++	want := []byte{VersionSocks5, 2, MethodNoAuth, MethodUserPassAuth}
++	assert.Equal(t, want, mr.Bytes())
++
++	mr1, err := ParseMethodRequest(bytes.NewReader(want))
++	require.NoError(t, err)
++	assert.Equal(t, mr, mr1)
++}
++
++func TestMethodReply(t *testing.T) {
++	mr, err := ParseMethodReply(bytes.NewReader([]byte{VersionSocks5, RepSuccess}))
++	require.NoError(t, err)
++	assert.Equal(t, MethodReply{VersionSocks5, RepSuccess}, mr)
++}
+diff --git a/third_party/go-socks5/statute/statute.go b/third_party/go-socks5/statute/statute.go
+new file mode 100644
+index 0000000..4b33a18
+--- /dev/null
++++ b/third_party/go-socks5/statute/statute.go
+@@ -0,0 +1,60 @@
++package statute
++
++import (
++	"errors"
++)
++
++// VersionSocks5 socks protocol version
++const VersionSocks5 = byte(0x05)
++
++// request command defined
++const (
++	CommandConnect   = byte(0x01)
++	CommandBind      = byte(0x02)
++	CommandAssociate = byte(0x03)
++)
++
++// method defined
++const (
++	MethodNoAuth       = byte(0x00)
++	MethodGSSAPI       = byte(0x01) // TODO: not support now
++	MethodUserPassAuth = byte(0x02)
++	MethodNoAcceptable = byte(0xff)
++)
++
++// address type defined
++const (
++	ATYPIPv4   = byte(0x01)
++	ATYPDomain = byte(0x03)
++	ATYPIPv6   = byte(0x04)
++)
++
++// reply status
++const (
++	RepSuccess uint8 = iota
++	RepServerFailure
++	RepRuleFailure
++	RepNetworkUnreachable
++	RepHostUnreachable
++	RepConnectionRefused
++	RepTTLExpired
++	RepCommandNotSupported
++	RepAddrTypeNotSupported
++	// 0x09 - 0xff unassigned
++)
++
++// auth defined
++const (
++	// user password version
++	UserPassAuthVersion = byte(0x01)
++	// auth status
++	AuthSuccess = byte(0x00)
++	AuthFailure = byte(0x01)
++)
++
++// error defined
++var (
++	ErrUnrecognizedAddrType = errors.New("unrecognized address type")
++	ErrNotSupportVersion    = errors.New("not support version")
++	ErrNotSupportMethod     = errors.New("not support method")
++)
