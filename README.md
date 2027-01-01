@@ -46,7 +46,7 @@ wget -O wp.tar.gz https://raw.githubusercontent.com/catnode/warp/main/wireproxy/
 wireproxy -v
 ```
 
-安装后 `wireproxy -v` 应显示 `v1.1.3-9-ge000749-socks5fix2`。
+安装后 `wireproxy -v` 应显示 `v1.1.3-9-ge000749-socks5fix3`。
 
 注意：
 - 已安装的旧脚本请不要运行 `warp v`，它会更新成其他来源的版本；请先用上面的命令下载本仓库的 `menu.sh`。
