@@ -46,7 +46,7 @@ wget -O wp.tar.gz https://raw.githubusercontent.com/catnode/warp/main/wireproxy/
 wireproxy -v
 ```
 
-`wireproxy -v` should then print `v1.1.3-9-ge000749-socks5fix2`.
+`wireproxy -v` should then print `v1.1.3-9-ge000749-socks5fix3`.
 
 Notes:
 - Do not run `warp v` in a previously installed script: it updates from another source. Download `menu.sh` from this repository with the command above first.
