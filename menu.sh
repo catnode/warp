@@ -651,8 +651,8 @@ ip_info() {
 
   # 对于查 socks5 代理的 IP，需要用另一个 IP api
   if grep -q 'socks5'  <<< "$INTERFACE_SOCK5"; then
-    local WAN=$(curl -s -A a --retry 2 $INTERFACE_SOCK5 https://api-ipv${CHECK_46}.ip.sb/ip) &&
-    local IP_JSON=$(curl -sm2 --retry 2 http://ip.cloudflare.nyc.mn/${WAN}${IS_CHINESE}) &&
+    local WAN=$(curl -fsS -A a --connect-timeout 3 --max-time 5 --retry 1 --retry-max-time 5 $INTERFACE_SOCK5 https://api-ipv${CHECK_46}.ip.sb/ip 2>/dev/null) && [[ -n "$WAN" ]] &&
+    local IP_JSON=$(curl -fsS --connect-timeout 2 --max-time 2 --retry 1 --retry-max-time 3 "http://ip.cloudflare.nyc.mn/${WAN}${IS_CHINESE}" 2>/dev/null) &&
     grep -qi '"isp".*Cloudflare' <<< "$IP_JSON" && local IP_TRACE='on'
   else
     local IP_JSON=$(curl --retry 2 -ksm2 $INTERFACE_SOCK5 -$CHECK_46 http://ip.cloudflare.nyc.mn${IS_CHINESE}) &&
